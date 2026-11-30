@@ -1,3 +1,157 @@
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+import uuid
+from sqlalchemy import UniqueConstraint
+from sqlmodel import Field, Relationship, SQLModel
+
+
+# ==========================================
+# 1. ENUMS
+# ==========================================
+
+class Country(str, Enum):
+    LIBERIA = "Liberia"
+    GHANA = "Ghana"
+    NIGERIA = "Nigeria"
+
+
+class Currency(str, Enum):
+    USD = "USD"
+    LRD = "LRD"
+    GHS = "GHS"
+    NGN = "NGN"
+
+
+class SubscriptionPlan(str, Enum):
+    STARTER = "Starter"
+    PRO = "Pro"
+    PREMIUM = "Premium"
+
+
+class SaleType(str, Enum):
+    IMMEDIATE = "Immediate"      # Paid 100% upfront & goods taken immediately
+    CREDIT_SALE = "Credit Sale"  # Deposit paid, goods taken now, balance paid later
+    LAYAWAY = "Layaway"          # Deposit paid, goods held until paid in full
+
+
+class PaymentStatus(str, Enum):
+    PAID = "Paid"
+    PARTIAL = "Partial"
+
+
+# ==========================================
+# 2. COUNTRY CONFIGURATION RULES
+# ==========================================
+
+# Auto-assigned base reporting currency per country
+COUNTRY_BASE_CURRENCY: dict[Country, Currency] = {
+    Country.LIBERIA: Currency.USD,
+    Country.GHANA: Currency.GHS,
+    Country.NIGERIA: Currency.NGN,
+}
+
+# Allowed currencies for pricing & paying receipts (Liberia supports BOTH USD and LRD)
+COUNTRY_ALLOWED_CURRENCIES: dict[Country, list[Currency]] = {
+    Country.LIBERIA: [Currency.USD, Currency.LRD],
+    Country.GHANA: [Currency.GHS],
+    Country.NIGERIA: [Currency.NGN],
+}
+
+
+# ==========================================
+# 3. DATABASE MODELS (SQLModel)
+# ==========================================
+
+class Organization(SQLModel, table=True):
+    __tablename__ = "organizations"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    name: str = Field(max_length=255)
+    country: Country = Field(default=Country.LIBERIA)
+    base_currency: Currency = Field(nullable=False)  # Auto-filled from COUNTRY_BASE_CURRENCY
+    plan: SubscriptionPlan = Field(default=SubscriptionPlan.STARTER)
+
+    # Optional: Saves cashier from typing LRD rate repeatedly on small LRD items (e.g., 190.00)
+    daily_exchange_rate: Decimal | None = Field(default=None, max_digits=19, decimal_places=6)
+
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class PaymentMethod(SQLModel, table=True):
+    __tablename__ = "payment_methods"
+    __table_args__ = (
+        UniqueConstraint("name", "country", name="uq_payment_method_name_country"),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    name: str = Field(max_length=100)                    # e.g., "Cash", "MTN MoMo", "OPay"
+    provider_code: str = Field(unique=True, index=True)  # e.g., "cash_lr", "mtn_momo_lr", "opay_ng"
+    logo: str | None = Field(default=None)
+    active: bool = Field(default=True)
+    country: Country = Field(index=True)                 # Required: ties method to one country
+
+
+class Receipt(SQLModel, table=True):
+    __tablename__ = "receipts"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organizations.id", index=True)
+    customer_id: uuid.UUID | None = Field(default=None, foreign_key="customers.id", index=True)
+    receipt_number: str = Field(unique=True, index=True)  # e.g., "INV-A1B2C3"
+
+    # Sale & Delivery State
+    sale_type: SaleType = Field(default=SaleType.IMMEDIATE)
+    goods_delivered: bool = Field(default=True)  # False for Layaway until balance_due == 0 & released
+    status: PaymentStatus = Field(default=PaymentStatus.PAID)
+    due_date: date | None = Field(default=None)  # Required when status == PaymentStatus.PARTIAL
+
+    # 1. Display / Pricing Currency (What the cashier priced the item in, e.g. 500 LRD or 200 USD)
+    sale_currency: Currency = Field(nullable=False)
+    sale_total: Decimal = Field(max_digits=19, decimal_places=4)
+    sale_exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+
+    # 2. Accounting Base Currency Totals (Always in org.base_currency: USD, GHS, or NGN)
+    base_currency: Currency = Field(nullable=False)
+    base_total: Decimal = Field(max_digits=19, decimal_places=4)          # Converted total (e.g., 2.63 USD)
+    amount_paid_base: Decimal = Field(default=Decimal("0.00"), max_digits=19, decimal_places=4)
+    balance_due: Decimal = Field(max_digits=19, decimal_places=4)
+
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+    # Relationship to individual payment slips (initial deposit + future installments)
+    payments: list["ReceiptPayment"] = Relationship(
+        back_populates="receipt",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+
+
+class ReceiptPayment(SQLModel, table=True):
+    __tablename__ = "receipt_payments"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    receipt_id: uuid.UUID = Field(foreign_key="receipts.id", index=True)
+    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
+    payment_slip_number: str = Field(unique=True, index=True)  # e.g., "PAY-9F8E7D"
+
+    # Accounting Base Equivalent (reduces Receipt.balance_due)
+    amount_base: Decimal = Field(max_digits=19, decimal_places=4)
+
+    # Actual Money Handed Over by Customer (e.g., 500.00 LRD via MTN MoMo)
+    payment_currency: Currency = Field(nullable=False)
+    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+    amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)
+
+    paid_at: datetime = Field(default_factory=datetime.utcnow)
+
+    receipt: Receipt = Relationship(back_populates="payments")
+
+
+
+
+
+
+
 class SaleType(str, Enum):
     IMMEDIATE = "Immediate"      # Paid in full & taken immediately
     CREDIT_SALE = "Credit Sale"  # Deposit paid, goods taken now, balance paid later
