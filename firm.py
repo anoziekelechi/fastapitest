@@ -91,25 +91,80 @@ class PaymentMethod(SQLModel, table=True):
     active: bool = Field(default=True)
     country: Country = Field(index=True)                 # Required: ties method to one country
 
-
+# 1. Master Bill / Order
 class Receipt(SQLModel, table=True):
     __tablename__ = "receipts"
 
-    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    organization_id: uuid.UUID = Field(foreign_key="organizations.id", index=True)
-    customer_id: uuid.UUID | None = Field(default=None, foreign_key="customers.id", index=True)
-    receipt_number: str = Field(unique=True, index=True)  # e.g., "INV-A1B2C3"
+    firm_id fk to Firm
+    branch_id fk to Branch
+    paymethod_method_id fk to  FirmPaymentMethod
+    
+    receipt_number: str = Field(unique=True, index=True)  # e.g., "INV-A1B2C3" need func to auto generate this
+     # Customer details
+    customer_fullname: str = Field(
+        sa_column=Column(String(200), nullable=False)
+    )
+    customer_email: str | None = Field(
+        default=None,
+        sa_column=Column(String(255), nullable=True)
+    )
+    customer_address: str = Field(
+        sa_column=Column(Text, nullable=False)
+    )
+    customer_phone: str = Field(
+        sa_column=Column(String(20), nullable=False)
+    )
+    # PRODUCT DETAIL
+    product_name: str = Field(
+        sa_column=Column(String(200), nullable=False)
+    )
+    serial_number: str = Field(
+        sa_column=Column(String(100), nullable=False)
+    )
+    quantity: int = Field(
+        sa_column=Column(Integer, nullable=False)
+    )
+    unit_price: Decimal = Field(
+        sa_column=Column(Numeric(precision=12, scale=2), nullable=False)
+    )
+    discount: Decimal = Field(
+    default=Decimal("0.00"),
+    sa_column=Column(
+        Numeric(precision=12, scale=2),
+        nullable=False,
+        server_default="0"
+        ),
+    )
+
+    tax: Decimal = Field(
+    default=Decimal("0.00"),
+    sa_column=Column(
+        Numeric(precision=12, scale=2),
+        nullable=False,
+        server_default="0",
+        ),
+    )
+   
+    shipping: Decimal = Field(
+    default=Decimal("0.00"),
+    sa_column=Column(
+        Numeric(precision=12, scale=2),
+        nullable=False,
+        server_default="0"
+        ),
+    )
 
     # Sale & Delivery State
     sale_type: SaleType = Field(default=SaleType.IMMEDIATE)
     goods_delivered: bool = Field(default=True)  # False for Layaway until balance_due == 0 & released
     status: PaymentStatus = Field(default=PaymentStatus.PAID)
     due_date: date | None = Field(default=None)  # Required when status == PaymentStatus.PARTIAL
+    #allow user to store date in YYYY-MM-DD in db and show customer DD MMM YYYY in receipt
 
-    # 1. Display / Pricing Currency (What the cashier priced the item in, e.g. 500 LRD or 200 USD)
-    sale_currency: Currency = Field(nullable=False)
+    # 1. Display / Pricing Currency (What the cashier priced the item in, e.g. 500 LRD or 200 USD,20000NGN,500GHS)
+    sale_currency: Currency = Field(nullable=False)# user select from COUNTRY_ALLOWED_CURRENCIES:
     sale_total: Decimal = Field(max_digits=19, decimal_places=4)
-    sale_exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+    sale_exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6,nullable=True)#only Liberia needs this
 
     # 2. Accounting Base Currency Totals (Always in org.base_currency: USD, GHS, or NGN)
     base_currency: Currency = Field(nullable=False)
@@ -117,32 +172,54 @@ class Receipt(SQLModel, table=True):
     amount_paid_base: Decimal = Field(default=Decimal("0.00"), max_digits=19, decimal_places=4)
     balance_due: Decimal = Field(max_digits=19, decimal_places=4)
 
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-
-    # Relationship to individual payment slips (initial deposit + future installments)
-    payments: list["ReceiptPayment"] = Relationship(
-        back_populates="receipt",
-        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+      subtotal: Decimal = Field(
+        sa_column=Column(Numeric(precision=12, scale=2), nullable=False)
+    )
+    
+    net_total: Decimal = Field(
+        sa_column=Column(Numeric(precision=12, scale=2), nullable=False)
+    )
+    grand_total: Decimal = Field(
+        sa_column=Column(Numeric(precision=12, scale=2), nullable=False)
     )
 
+    
+    prepared_by: str = Field(
+        sa_column=Column(String(200), nullable=False)
+    )
 
+   
+
+ # Relationship to individual payment slips (initial deposit + future installments)
+ # Relationships
+    branch:Optional["Branch"] = Relationship(back_populates="receipts")
+    firm: Optional["Firm"] = Relationship(back_populates="receipts")
+    payment_method: Optional["FirmPaymentMethods"] = Relationship(
+        back_populates="receipts"
+    )
+    # payments: list["ReceiptPayment"] = Relationship(
+    #     back_populates="receipt",
+    #     sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    # )
+
+# for accepting installment and layway payment
+# 2. Individual Payment Installment Slip (Printed each time buyer brings money)
 class ReceiptPayment(SQLModel, table=True):
     __tablename__ = "receipt_payments"
 
-    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    receipt_id: uuid.UUID = Field(foreign_key="receipts.id", index=True)
-    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
-    payment_slip_number: str = Field(unique=True, index=True)  # e.g., "PAY-9F8E7D"
+    receipt_id: fk fro Receipt
+    payment_method_id: fk to FirmpaymentMethod
+    payment_slip_number: str = Field(unique=True, index=True)  # e.g., "01" auto generated via function
 
     # Accounting Base Equivalent (reduces Receipt.balance_due)
     amount_base: Decimal = Field(max_digits=19, decimal_places=4)
 
     # Actual Money Handed Over by Customer (e.g., 500.00 LRD via MTN MoMo)
     payment_currency: Currency = Field(nullable=False)
-    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)#optional field
     amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)
 
-    paid_at: datetime = Field(default_factory=datetime.utcnow)
+
 
     receipt: Receipt = Relationship(back_populates="payments")
 
@@ -162,69 +239,6 @@ class PaymentStatus(str, Enum):
     PAID = "Paid"
     PARTIAL = "Partial"
 
-
-
-
-# 1. Master Bill / Order
-class Receipt(SQLModel, table=True):
-    __tablename__ = "receipts"
-
-    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    organization_id: uuid.UUID = Field(foreign_key="organizations.id", index=True)
-    customer_id: uuid.UUID | None = Field(default=None, foreign_key="customers.id", index=True)
-    receipt_number: str = Field(index=True)  # e.g., "INV-1001"
-
-    sale_type: SaleType = Field(default=SaleType.IMMEDIATE)
-    goods_delivered: bool = Field(default=True)  # False for Layaway until final pickup!
-
-    base_currency: Currency
-    base_total: Decimal = Field(max_digits=19, decimal_places=4)          # e.g., 20.00 or 100.00
-    amount_paid_base: Decimal = Field(default=Decimal("0"), max_digits=19, decimal_places=4)
-    balance_due: Decimal = Field(max_digits=19, decimal_places=4)
-    status: PaymentStatus = Field(default=PaymentStatus.UNPAID)
-    due_date: date | None = Field(default=None)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-
-    payments: list["ReceiptPayment"] = Relationship(back_populates="receipt")
-
-
-# 2. Individual Payment Installment Slip (Printed each time buyer brings money)
-class ReceiptPayment(SQLModel, table=True):
-    __tablename__ = "receipt_payments"
-
-    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    receipt_id: uuid.UUID = Field(foreign_key="receipts.id", index=True)
-    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
-    payment_slip_number: str = Field(index=True)  # e.g., "PAY-0001", "PAY-0002"
-
-    # Amount paid in this specific installment
-    amount_base: Decimal = Field(max_digits=19, decimal_places=4)       # e.g., 3.00 USD
-    payment_currency: Currency                                          # e.g., LRD or USD
-    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
-    amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)    # e.g., 570.00 LRD
-    paid_at: datetime = Field(default_factory=datetime.utcnow)
-
-    receipt: Receipt = Relationship
-
-
-e__ = "receipts"
-
-    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
-    organization_id: uuid.UUID = Field(foreign_key="organizations.id", index=True)
-    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
-
-    receipt_number: str = Field(index=True)
-    base_currency: Currency
-    base_total: Decimal = Field(max_digits=19, decimal_places=4)
-    amount_paid_base: Decimal = Field(max_digits=19, decimal_places=4)
-    balance_due: Decimal = Field(max_digits=19, decimal_places=4)
-    status: PaymentStatus = Field(default=PaymentStatus.PAID)
-    due_date: date | None = Field(default=None)
-
-    payment_currency: Currency
-    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
-    paid_amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 
