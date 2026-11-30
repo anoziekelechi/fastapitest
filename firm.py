@@ -1,3 +1,469 @@
+class SaleType(str, Enum):
+    IMMEDIATE = "Immediate"      # Paid in full & taken immediately
+    CREDIT_SALE = "Credit Sale"  # Deposit paid, goods taken now, balance paid later
+    LAYAWAY = "Layaway"          # Deposit paid, goods held until paid in full
+
+
+class PaymentStatus(str, Enum):
+    PAID = "Paid"
+    PARTIAL = "Partial"
+
+
+
+
+# 1. Master Bill / Order
+class Receipt(SQLModel, table=True):
+    __tablename__ = "receipts"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organizations.id", index=True)
+    customer_id: uuid.UUID | None = Field(default=None, foreign_key="customers.id", index=True)
+    receipt_number: str = Field(index=True)  # e.g., "INV-1001"
+
+    sale_type: SaleType = Field(default=SaleType.IMMEDIATE)
+    goods_delivered: bool = Field(default=True)  # False for Layaway until final pickup!
+
+    base_currency: Currency
+    base_total: Decimal = Field(max_digits=19, decimal_places=4)          # e.g., 20.00 or 100.00
+    amount_paid_base: Decimal = Field(default=Decimal("0"), max_digits=19, decimal_places=4)
+    balance_due: Decimal = Field(max_digits=19, decimal_places=4)
+    status: PaymentStatus = Field(default=PaymentStatus.UNPAID)
+    due_date: date | None = Field(default=None)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+    payments: list["ReceiptPayment"] = Relationship(back_populates="receipt")
+
+
+# 2. Individual Payment Installment Slip (Printed each time buyer brings money)
+class ReceiptPayment(SQLModel, table=True):
+    __tablename__ = "receipt_payments"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    receipt_id: uuid.UUID = Field(foreign_key="receipts.id", index=True)
+    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
+    payment_slip_number: str = Field(index=True)  # e.g., "PAY-0001", "PAY-0002"
+
+    # Amount paid in this specific installment
+    amount_base: Decimal = Field(max_digits=19, decimal_places=4)       # e.g., 3.00 USD
+    payment_currency: Currency                                          # e.g., LRD or USD
+    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+    amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)    # e.g., 570.00 LRD
+    paid_at: datetime = Field(default_factory=datetime.utcnow)
+
+    receipt: Receipt = Relationship
+
+
+e__ = "receipts"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    organization_id: uuid.UUID = Field(foreign_key="organizations.id", index=True)
+    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
+
+    receipt_number: str = Field(index=True)
+    base_currency: Currency
+    base_total: Decimal = Field(max_digits=19, decimal_places=4)
+    amount_paid_base: Decimal = Field(max_digits=19, decimal_places=4)
+    balance_due: Decimal = Field(max_digits=19, decimal_places=4)
+    status: PaymentStatus = Field(default=PaymentStatus.PAID)
+    due_date: date | None = Field(default=None)
+
+    payment_currency: Currency
+    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+    paid_amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+
+
+
+class Country(str, Enum):
+    LIBERIA = "Liberia"
+    GHANA = "Ghana"
+    NIGERIA = "Nigeria"
+
+
+class Currency(str, Enum):
+    USD = "USD"
+    LRD = "LRD"
+    GHS = "GHS"
+    NGN = "NGN"
+
+
+# 1. Auto-assigned base reporting currency per country
+COUNTRY_BASE_CURRENCY: dict[Country, Currency] = {
+    Country.LIBERIA: Currency.USD,
+    Country.GHANA: Currency.GHS,
+    Country.NIGERIA: Currency.NGN,
+}
+
+# 2. Allowed payment currencies on receipts (Liberia still supports BOTH USD and LRD)
+COUNTRY_ALLOWED_CURRENCIES: dict[Country, list[Currency]] = {
+    Country.LIBERIA: [Currency.USD, Currency.LRD],
+    Country.GHANA: [Currency.GHS],
+    Country.NIGERIA: [Currency.NGN],
+}
+
+
+
+
+
+2. Individual Payment Installment Slip (Printed each time buyer brings money)
+class ReceiptPayment(SQLModel, table=True):
+    __tablename__ = "receipt_payments"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    receipt_id: uuid.UUID = Field(foreign_key="receipts.id", index=True)
+    payment_method_id: uuid.UUID = Field(foreign_key="payment_methods.id", index=True)
+    payment_slip_number: str = Field(index=True)  # e.g., "PAY-0001", "PAY-0002"
+
+    # Amount paid in this specific installment
+    amount_base: Decimal = Field(max_digits=19, decimal_places=4)       # e.g., 3.00 USD
+    payment_currency: Currency                                          # e.g., LRD or USD
+    exchange_rate: Decimal = Field(default=Decimal("1.000000"), max_digits=19, decimal_places=6)
+    amount_foreign: Decimal = Field(max_digits=19, decimal_places=4)    # e.g., 570.00 LRD
+    paid_at: datetime = Field(default_factory=datetime.utcnow)
+
+    receipt: Receipt = Relationship(back_populates="payments")
+
+
+
+
+
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from sqlmodel import Session, SQLModel
+
+router = APIRouter(prefix="/receipts", tags=["Receipts & Installments"])
+
+
+# --- 1. Request & Response Schemas ---
+
+class InitialPaymentInput(SQLModel):
+    amount_base: Decimal                       # e.g., 15.00 (USD)
+    payment_method_id: uuid.UUID
+    payment_currency: Currency | None = None   # Optional: defaults to org.base_currency
+    exchange_rate: Decimal | None = None       # Optional: ONLY required if Liberia pays in LRD
+
+
+class ReceiptCreate(SQLModel):
+    organization_id: uuid.UUID
+    customer_id: uuid.UUID | None = None
+    sale_type: SaleType = SaleType.IMMEDIATE   # Immediate, Credit Sale, or Layaway
+    base_total: Decimal                        # Total bill: e.g., 20.00 or 100.00
+    due_date: date | None = None               # Required if balance remains
+    initial_payment: InitialPaymentInput | None = None  # Omit if $0 paid upfront
+
+
+class InstallmentCreate(SQLModel):
+    amount_base: Decimal                       # e.g., 3.00 (USD)
+    payment_method_id: uuid.UUID
+    payment_currency: Currency | None = None
+    exchange_rate: Decimal | None = None
+
+
+class ReceiptResponse(SQLModel):
+    id: uuid.UUID
+    receipt_number: str
+    sale_type: SaleType
+    goods_delivered: bool
+    base_currency: Currency
+    base_total: Decimal
+    amount_paid_base: Decimal
+    balance_due: Decimal
+    status: PaymentStatus
+    due_date: date | None
+    payments: list[ReceiptPayment]
+
+
+# --- 2. Shared Payment Helper (Used by BOTH Endpoints) ---
+
+def _process_payment(
+    session: Session,
+    org: Organization,
+    receipt: Receipt,
+    amount_base: Decimal,
+    payment_method_id: uuid.UUID,
+    payment_currency: Currency | None,
+    exchange_rate: Decimal | None,
+) -> ReceiptPayment:
+    # A. Validate amount
+    if amount_base <= 0:
+        raise HTTPException(status_code=400, detail="Payment amount must be greater than 0")
+    if amount_base > receipt.balance_due:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment ({amount_base}) exceeds remaining balance ({receipt.balance_due})",
+        )
+
+    # B. Validate PaymentMethod belongs to Organization's Country & is active
+    pm = session.get(PaymentMethod, payment_method_id)
+    if not pm or not pm.active:
+        raise HTTPException(status_code=400, detail="Invalid or inactive payment method")
+    if pm.country != org.country:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{pm.name} is not available for businesses in {org.country.value}",
+        )
+
+    # C. Validate Currency against Organization's Country
+    pay_currency = payment_currency or org.base_currency
+    if pay_currency not in COUNTRY_ALLOWED_CURRENCIES[org.country]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{pay_currency.value} is not accepted in {org.country.value}",
+        )
+
+    # D. Validate Exchange Rate (only needed when paying in a different currency, e.g. LRD on USD base)
+    if pay_currency == org.base_currency:
+        rate = Decimal("1.0")
+    else:
+        if not exchange_rate or exchange_rate <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Exchange rate is required when paying in {pay_currency.value}",
+            )
+        rate = exchange_rate
+
+    paid_foreign = (amount_base * rate).quantize(Decimal("0.01"))
+
+    # E. Create Payment Slip
+    payment_slip = ReceiptPayment(
+        receipt_id=receipt.id,
+        payment_method_id=pm.id,
+        payment_slip_number=f"PAY-{uuid.uuid4().hex[:6].upper()}",
+        amount_base=amount_base,
+        payment_currency=pay_currency,
+        exchange_rate=rate,
+        amount_foreign=paid_foreign,
+    )
+    session.add(payment_slip)
+
+    # F. Update Master Receipt Running Totals & Status
+    receipt.amount_paid_base = (receipt.amount_paid_base + amount_base).quantize(Decimal("0.01"))
+    receipt.balance_due = (receipt.base_total - receipt.amount_paid_base).quantize(Decimal("0.01"))
+    receipt.status = PaymentStatus.PAID if receipt.balance_due == 0 else PaymentStatus.PARTIAL
+
+    return payment_slip
+
+
+# --- 3. Endpoint 1: Create Master Receipt (Immediate, Credit Sale, or Layaway) ---
+
+@router.post("", response_model=ReceiptResponse)
+def create_receipt(payload: ReceiptCreate, session: Session = Depends(get_session)):
+    org = session.get(Organization, payload.organization_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    if payload.base_total <= 0:
+        raise HTTPException(status_code=400, detail="Total bill must be greater than 0")
+
+    # Layaway items are NOT delivered until paid in full; Credit/Immediate sales are delivered now
+    goods_delivered = False if payload.sale_type == SaleType.LAYAWAY else True
+
+    receipt = Receipt(
+        organization_id=org.id,
+        customer_id=payload.customer_id,
+        receipt_number=f"INV-{uuid.uuid4().hex[:6].upper()}",
+        sale_type=payload.sale_type,
+        goods_delivered=goods_delivered,
+        base_currency=org.base_currency,
+        base_total=payload.base_total,
+        amount_paid_base=Decimal("0.00"),
+        balance_due=payload.base_total,
+        status=PaymentStatus.UNPAID,
+        due_date=payload.due_date,
+    )
+    session.add(receipt)
+    session.flush()  # Generates receipt.id without committing yet
+
+    # Process initial deposit/payment if customer paid anything today
+    if payload.initial_payment:
+        _process_payment(
+            session=session,
+            org=org,
+            receipt=receipt,
+            amount_base=payload.initial_payment.amount_base,
+            payment_method_id=payload.initial_payment.payment_method_id,
+            payment_currency=payload.initial_payment.payment_currency,
+            exchange_rate=payload.initial_payment.exchange_rate,
+        )
+
+    # Enforce rules by sale type
+    if receipt.balance_due > 0:
+        if payload.sale_type == SaleType.IMMEDIATE:
+            raise HTTPException(status_code=400, detail="Immediate sales must be paid in full")
+        if not payload.due_date:
+            raise HTTPException(status_code=400, detail="A due_date is required when a balance remains")
+
+    # TODO: Post initial JournalEntry to Ledger here before committing!
+    # - Immediate / Credit Sale: Debit Cash (paid), Debit AR (balance), Credit Sales Revenue (total)
+    # - Layaway: Debit Cash (paid), Credit Customer Deposits Liability (paid)
+
+    session.commit()
+    session.refresh(receipt)
+    return receipt
+
+
+# --- 4. Endpoint 2: Record Subsequent Installment Payment ($3 next week) ---
+
+@router.post("/{receipt_id}/payments", response_model=ReceiptResponse)
+def add_receipt_payment(
+    receipt_id: uuid.UUID,
+    payload: InstallmentCreate,
+    session: Session = Depends(get_session),
+):
+    receipt = session.get(Receipt, receipt_id)
+    if not receipt:
+        raise HTTPException(status_code=404, detail="Receipt not found")
+
+    if receipt.balance_due <= 0:
+        raise HTTPException(status_code=400, detail="This receipt is already paid in full")
+
+    org = session.get(Organization, receipt.organization_id)
+
+    _process_payment(
+        session=session,
+        org=org,
+        receipt=receipt,
+        amount_base=payload.amount_base,
+        payment_method_id=payload.payment_method_id,
+        payment_currency=payload.payment_currency,
+        exchange_rate=payload.exchange_rate,
+    )
+
+    # TODO: Post installment JournalEntry to Ledger here before committing!
+    # - If receipt.sale_type == SaleType.CREDIT_SALE:
+    #       Debit Cash/MoMo (amount_base) | Credit Accounts Receivable (amount_base)
+    # - If receipt.sale_type == SaleType.LAYAWAY:
+    #       Debit Cash/MoMo (amount_base) | Credit Customer Deposits Liability (amount_base)
+
+    session.commit()
+    session.refresh(receipt)
+    return receipt
+
+
+# --- 5. Endpoint 3: Mark Layaway Goods Delivered (Once Paid in Full) ---
+
+@router.post("/{receipt_id}/deliver", response_model=ReceiptResponse)
+def mark_layaway_delivered(receipt_id: uuid.UUID, session: Session = Depends(get_session)):
+    receipt = session.get(Receipt, receipt_id)
+    if not receipt:
+        raise HTTPException(status_code=404, detail="Receipt not found")
+
+    if receipt.goods_delivered:
+        raise HTTPException(status_code=400, detail="Goods have already been delivered")
+
+    if receipt.balance_due > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot release Layaway goods while balance of {receipt.balance_due} remains",
+        )
+
+    receipt.goods_delivered = True
+
+    # TODO: Post revenue recognition JournalEntry to Ledger here!
+    # Debit Customer Deposits Liability (base_total) | Credit Sales Revenue (base_total)
+
+    session.commit()
+    session.refresh(receipt)
+    return receipt
+
+
+#latest 
+class SaleType(str, Enum):
+    IMMEDIATE = "Immediate"      # Paid in full & taken immediately
+    CREDIT_SALE = "Credit Sale"  # Deposit paid, goods taken now, balance paid later
+    LAYAWAY = "Layaway"          # Deposit paid, goods held until paid in full
+
+
+class PaymentStatus(str, Enum):
+    PAID = "Paid"
+    PARTIAL = "Partial"
+
+
+class ReceiptCreate(SQLModel):
+    organization_id: uuid.UUID
+    customer_id: uuid.UUID | None = None
+    sale_type: SaleType = SaleType.IMMEDIATE
+    base_total: Decimal
+    due_date: date | None = None
+    initial_payment: InitialPaymentInput  # Required! Every receipt needs at least a deposit
+
+
+
+@router.post("", response_model=ReceiptResponse)
+def create_receipt(payload: ReceiptCreate, session: Session = Depends(get_session)):
+    org = session.get(Organization, payload.organization_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    if payload.base_total <= 0:
+        raise HTTPException(status_code=400, detail="Total bill must be greater than 0")
+
+    deposit = payload.initial_payment.amount_base
+
+    # 1. Enforce exact payment rules per SaleType
+    if payload.sale_type == SaleType.IMMEDIATE:
+        if deposit != payload.base_total:
+            raise HTTPException(
+                status_code=400,
+                detail="Immediate sales must be paid in full upfront.",
+            )
+    else:  # CREDIT_SALE or LAYAWAY
+        if deposit <= 0 or deposit >= payload.base_total:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{payload.sale_type.value} requires a partial deposit greater than 0 and less than {payload.base_total}.",
+            )
+        if not payload.due_date:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A due_date is required for {payload.sale_type.value}.",
+            )
+
+    # 2. Layaway goods stay in the shop until paid in full; Immediate & Credit Sale leave now
+    goods_delivered = False if payload.sale_type == SaleType.LAYAWAY else True
+
+    receipt = Receipt(
+        organization_id=org.id,
+        customer_id=payload.customer_id,
+        receipt_number=f"INV-{uuid.uuid4().hex[:6].upper()}",
+        sale_type=payload.sale_type,
+        goods_delivered=goods_delivered,
+        base_currency=org.base_currency,
+        base_total=payload.base_total,
+        amount_paid_base=Decimal("0.00"),
+        balance_due=payload.base_total,
+        status=PaymentStatus.PARTIAL,  # _process_payment flips this to PAID if balance_due == 0
+        due_date=payload.due_date,
+    )
+    session.add(receipt)
+    session.flush()
+
+    # 3. Record the mandatory initial payment/deposit
+    _process_payment(
+        session=session,
+        org=org,
+        receipt=receipt,
+        amount_base=deposit,
+        payment_method_id=payload.initial_payment.payment_method_id,
+        payment_currency=payload.initial_payment.payment_currency,
+        exchange_rate=payload.initial_payment.exchange_rate,
+    )
+
+    session.commit()
+    session.refresh(receipt)
+    return receipt
+
+
+
+
+
+
+
 
 class FirmPaymentMethod(SQLModel, table=True):
     """
