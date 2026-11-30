@@ -225,6 +225,276 @@ class ReceiptPayment(SQLModel, table=True):
 
 
 
+from datetime import date, datetime
+from decimal import Decimal
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from sqlmodel import Session, SQLModel
+
+router = APIRouter(prefix="/receipts", tags=["Receipts & Installments"])
+
+
+# ==========================================
+# 1. REQUEST & RESPONSE SCHEMAS
+# ==========================================
+
+class InitialPaymentInput(SQLModel):
+    amount_base: Decimal                       # Amount paid in org base currency (USD, GHS, or NGN)
+    payment_method_id: uuid.UUID
+    payment_currency: Currency | None = None   # Optional: defaults to org.base_currency
+    daily_exchange_rate: Decimal | None = None # Optional: cashier inputs live LRD rate when paying in LRD
+
+
+class ReceiptCreate(SQLModel):
+    organization_id: uuid.UUID
+    customer_id: uuid.UUID | None = None
+    sale_type: SaleType = SaleType.IMMEDIATE
+    sale_currency: Currency | None = None      # Optional: defaults to org.base_currency ("LRD" for LRD-priced goods)
+    sale_total: Decimal                        # Total price in sale_currency (e.g., 500.00 LRD or 200.00 USD)
+    daily_exchange_rate: Decimal | None = None # Optional: cashier inputs live LRD rate if sale_currency is LRD
+    due_date: date | None = None               # Required for Credit Sale & Layaway
+    initial_payment: InitialPaymentInput       # Required: every sale needs at least a deposit
+
+
+class InstallmentCreate(SQLModel):
+    amount_base: Decimal                       # Installment amount in org base currency (e.g., 3.00 USD)
+    payment_method_id: uuid.UUID
+    payment_currency: Currency | None = None   # Optional: defaults to org.base_currency
+    daily_exchange_rate: Decimal | None = None # Optional: cashier inputs live LRD rate if paying in LRD
+
+
+class ReceiptResponse(SQLModel):
+    id: uuid.UUID
+    receipt_number: str
+    sale_type: SaleType
+    goods_delivered: bool
+    status: PaymentStatus
+    due_date: date | None
+    sale_currency: Currency
+    sale_total: Decimal
+    sale_exchange_rate: Decimal
+    base_currency: Currency
+    base_total: Decimal
+    amount_paid_base: Decimal
+    balance_due: Decimal
+    created_at: datetime
+    payments: list[ReceiptPayment]
+
+
+# ==========================================
+# 2. HELPER: RESOLVE & VALIDATE EXCHANGE RATE
+# ==========================================
+
+def _resolve_currency_and_rate(
+    org: Organization,
+    chosen_currency: Currency | None,
+    provided_rate: Decimal | None,
+    context_label: str,
+) -> tuple[Currency, Decimal]:
+    currency = chosen_currency or org.base_currency
+
+    if currency not in COUNTRY_ALLOWED_CURRENCIES[org.country]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{currency.value} is not allowed for {context_label} in {org.country.value}",
+        )
+
+    # Same as base currency (USD in Liberia, GHS in Ghana, NGN in Nigeria) -> rate is always 1.0
+    if currency == org.base_currency:
+        return currency, Decimal("1.000000")
+
+    # Foreign currency (e.g., LRD in Liberia) -> cashier must input live daily_exchange_rate
+    if not provided_rate or provided_rate <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"daily_exchange_rate is required when {context_label} currency is {currency.value}",
+        )
+
+    return currency, provided_rate
+
+
+# ==========================================
+# 3. HELPER: RECORD PAYMENT & UPDATE BALANCE
+# ==========================================
+
+def _process_payment(
+    session: Session,
+    org: Organization,
+    receipt: Receipt,
+    amount_base: Decimal,
+    payment_method_id: uuid.UUID,
+    payment_currency: Currency | None,
+    daily_exchange_rate: Decimal | None,
+) -> ReceiptPayment:
+    if amount_base <= 0:
+        raise HTTPException(status_code=400, detail="Payment amount must be greater than 0")
+    if amount_base > receipt.balance_due:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment ({amount_base}) exceeds remaining balance ({receipt.balance_due})",
+        )
+
+    # Validate PaymentMethod belongs to Organization's Country & is active
+    pm = session.get(PaymentMethod, payment_method_id)
+    if not pm or not pm.active:
+        raise HTTPException(status_code=400, detail="Invalid or inactive payment method")
+    if pm.country != org.country:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{pm.name} is not available for organizations in {org.country.value}",
+        )
+
+    # Validate payment_currency & live daily_exchange_rate
+    pay_currency, rate = _resolve_currency_and_rate(
+        org=org,
+        chosen_currency=payment_currency,
+        provided_rate=daily_exchange_rate,
+        context_label="payment",
+    )
+
+    # Exact foreign amount calculation:
+    # If receipt was priced in LRD and paid in full in LRD at the same rate, preserve exact sale_total (e.g. 500.00 LRD)
+    if (
+        pay_currency == receipt.sale_currency
+        and rate == receipt.sale_exchange_rate
+        and amount_base == receipt.base_total
+    ):
+        paid_foreign = receipt.sale_total
+    else:
+        paid_foreign = (amount_base * rate).quantize(Decimal("0.01"))
+
+    payment_slip = ReceiptPayment(
+        receipt_id=receipt.id,
+        payment_method_id=pm.id,
+        payment_slip_number=f"PAY-{uuid.uuid4().hex[:6].upper()}",
+        amount_base=amount_base,
+        payment_currency=pay_currency,
+        exchange_rate=rate,
+        amount_foreign=paid_foreign,
+    )
+    session.add(payment_slip)
+
+    # Update running totals & flip status to Paid when balance hits 0.00
+    receipt.amount_paid_base = (receipt.amount_paid_base + amount_base).quantize(Decimal("0.01"))
+    receipt.balance_due = (receipt.base_total - receipt.amount_paid_base).quantize(Decimal("0.01"))
+    receipt.status = PaymentStatus.PAID if receipt.balance_due == 0 else PaymentStatus.PARTIAL
+
+    return payment_slip
+
+
+# ==========================================
+# 4. ENDPOINT 1: CREATE RECEIPT (POST /receipts)
+# ==========================================
+
+@router.post("", response_model=ReceiptResponse)
+def create_receipt(payload: ReceiptCreate, session: Session = Depends(get_session)):
+    org = session.get(Organization, payload.organization_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    # Plan Guard: Starter cannot create Credit Sales (Pro & Premium can)
+    if payload.sale_type == SaleType.CREDIT_SALE and org.plan == SubscriptionPlan.STARTER:
+        raise HTTPException(
+            status_code=403,
+            detail="Upgrade to Pro plan to issue Credit Sales and track debtors.",
+        )
+
+    if payload.sale_total <= 0:
+        raise HTTPException(status_code=400, detail="Sale total must be greater than 0")
+
+    # Resolve pricing currency & convert sale_total into org.base_currency (USD, GHS, or NGN)
+    sale_curr, sale_rate = _resolve_currency_and_rate(
+        org=org,
+        chosen_currency=payload.sale_currency,
+        provided_rate=payload.daily_exchange_rate,
+        context_label="sale pricing",
+    )
+
+    base_total = (
+        payload.sale_total
+        if sale_curr == org.base_currency
+        else (payload.sale_total / sale_rate).quantize(Decimal("0.01"))
+    )
+
+    deposit = payload.initial_payment.amount_base
+
+    # Enforce deposit rules by SaleType
+    if payload.sale_type == SaleType.IMMEDIATE:
+        if deposit != base_total:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Immediate sales must be paid in full ({base_total} {org.base_currency.value}).",
+            )
+    else:  # CREDIT_SALE or LAYAWAY
+        if deposit <= 0 or deposit >= base_total:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{payload.sale_type.value} requires a partial deposit between 0 and {base_total}.",
+            )
+        if not payload.due_date:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A due_date is required for {payload.sale_type.value}.",
+            )
+
+    goods_delivered = False if payload.sale_type == SaleType.LAYAWAY else True
+
+    receipt = Receipt(
+        organization_id=org.id,
+        customer_id=payload.customer_id,
+        receipt_number=f"INV-{uuid.uuid4().hex[:6].upper()}",
+        sale_type=payload.sale_type,
+        goods_delivered=goods_delivered,
+        status=PaymentStatus.PARTIAL,
+        due_date=payload.due_date,
+        sale_currency=sale_curr,
+        sale_total=payload.sale_total,
+        sale_exchange_rate=sale_rate,
+        base_currency=org.base_currency,
+        base_total=base_total,
+        amount_paid_base=Decimal("0.00"),
+        balance_due=base_total,
+    )
+    session.add(receipt)
+    session.flush()
+
+    # Reuse sale's daily_exchange_rate for initial payment if cashier didn't re-enter it inside initial_payment
+    effective_payment_rate = (
+        payload.initial_payment.daily_exchange_rate or payload.daily_exchange_rate
+    )
+
+    _process_payment(
+        session=session,
+        org=org,
+        receipt=receipt,
+        amount_base=deposit,
+        payment_method_id=payload.initial_payment.payment_method_id,
+        payment_currency=payload.initial_payment.payment_currency,
+        daily_exchange_rate=effective_payment_rate,
+    )
+
+    session.commit()
+    session.refresh(receipt)
+    return receipt
+
+
+# ==========================================
+# 5. ENDPOINT 2: RECORD INSTALLMENT (POST /receipts/{receipt_id}/payments)
+# ==========================================
+
+@router.post("/{receipt_id}/payments", response_model=ReceiptResponse)
+def add_receipt_payment(
+    receipt_id: uuid.UUID,
+    payload: InstallmentCreate,
+    session: Session = Depends(get_session),
+):
+    receipt = session.get(Receipt, receipt_id)
+    if not receipt:
+        raise HTTPException(status_code=404, detail="Receipt not found")
+
+
+
+
 
 
 
