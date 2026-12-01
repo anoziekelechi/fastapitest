@@ -1,4 +1,9 @@
+from sqlalchemy import CheckConstraint
 
+__tablename__ = "receipt_items"
+__table_args__ = (
+    CheckConstraint("quantity >= 1", name="ck_receipt_items_qty_positive"),
+)
 
 """Receipt schemas."""
 
