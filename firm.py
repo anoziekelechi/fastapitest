@@ -1,3 +1,337 @@
+#latest
+# api/models/receipts.py
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+
+from sqlalchemy import (
+    Boolean, Column, ForeignKey, Integer, Numeric, String, Text,
+)
+from sqlalchemy import UniqueConstraint
+from sqlmodel import Field, Relationship, SQLModel
+
+from api.core.country import Currency, PaymentStatus, SaleType
+from api.core.ids import (
+    generate_payment_slip_number,
+    generate_quick_sale_number,
+    generate_receipt_number,
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# =============================================================================
+# RECEIPT — master bill / order
+# =============================================================================
+
+class Receipt(SQLModel, table=True):
+    """
+    Master receipt (bill / order OR quick-sale summary).
+
+    Supports four sale shapes:
+        - Immediate      : paid in full, goods taken
+        - Credit Sale    : deposit paid, goods taken, balance owed
+        - Layaway        : deposit paid, goods held until paid in full
+        - Quick Sale     : bulk walk-in sale, goods taken, paid in
+                           full; `is_bulk_daily_sale=True`; items
+                           live in `receipt_items`
+
+    Quick sales share the same table because they share the same
+    ledger (receipt + installments + base-currency accounting).
+    The `is_bulk_daily_sale` flag lets reads exclude them from the
+    "issued receipts" list — they're daily till summaries, not
+    individual customer receipts.
+    """
+
+    __tablename__ = "receipts"
+
+    # ------------------------------------------------------------------
+    # Identity / scope
+    # ------------------------------------------------------------------
+    id: int | None = Field(default=None, primary_key=True)
+
+    firm_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("firms.id", ondelete="RESTRICT"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    branch_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("branches.id", ondelete="RESTRICT"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    payment_method_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("firm_payment_methods.id", ondelete="RESTRICT"),
+            nullable=False,
+            index=True,
+        ),
+    )
+
+    receipt_number: str = Field(
+        default_factory=generate_receipt_number,
+        sa_column=Column(
+            String(20), nullable=False, unique=True, index=True,
+        ),
+    )
+
+    slug: str | None = Field(
+        default=None,
+        sa_column=Column(String(255), nullable=True, index=True),
+    )
+
+    # ------------------------------------------------------------------
+    # Bulk walk-in sale marker
+    # ------------------------------------------------------------------
+    is_bulk_daily_sale: bool = Field(
+        default=False,
+        sa_column=Column(
+            Boolean, nullable=False, server_default="0", index=True,
+        ),
+    )
+
+    # ------------------------------------------------------------------
+    # Customer (nullable for quick sales — walk-in customers are
+    # anonymous; only walk-in's payment method is known)
+    # ------------------------------------------------------------------
+    customer_fullname: str = Field(
+        sa_column=Column(String(200), nullable=False),
+    )
+    customer_email: str | None = Field(
+        default=None,
+        sa_column=Column(String(255), nullable=True),
+    )
+    customer_address: str = Field(
+        sa_column=Column(Text, nullable=False),
+    )
+    customer_phone: str = Field(
+        sa_column=Column(String(20), nullable=False),
+    )
+
+    # ------------------------------------------------------------------
+    # Product details — kept for single-product receipts.
+    #
+    # For quick sales, these are redundant (items live in
+    # `receipt_items`) and are filled with a summary: product_name =
+    # "Quick sale (N items)" etc., so old PDF templates still render.
+    # ------------------------------------------------------------------
+    product_name: str = Field(
+        sa_column=Column(String(200), nullable=False),
+    )
+    serial_number: str = Field(
+        sa_column=Column(String(100), nullable=False),
+    )
+    quantity: int = Field(
+        sa_column=Column(Integer, nullable=False),
+    )
+    unit_price: Decimal = Field(
+        sa_column=Column(Numeric(12, 2), nullable=False),
+    )
+    discount: Decimal = Field(
+        default=Decimal("0.00"),
+        sa_column=Column(
+            Numeric(12, 2), nullable=False, server_default="0",
+        ),
+    )
+    tax: Decimal = Field(
+        default=Decimal("0.00"),
+        sa_column=Column(
+            Numeric(12, 2), nullable=False, server_default="0",
+        ),
+    )
+    shipping: Decimal = Field(
+        default=Decimal("0.00"),
+        sa_column=Column(
+            Numeric(12, 2), nullable=False, server_default="0",
+        ),
+    )
+
+    subtotal: Decimal = Field(
+        sa_column=Column(Numeric(12, 2), nullable=False),
+    )
+    net_total: Decimal = Field(
+        sa_column=Column(Numeric(12, 2), nullable=False),
+    )
+    grand_total: Decimal = Field(
+        sa_column=Column(Numeric(12, 2), nullable=False),
+    )
+
+    # ------------------------------------------------------------------
+    # Sale state
+    # ------------------------------------------------------------------
+    sale_type: SaleType = Field(
+        default=SaleType.IMMEDIATE,
+        sa_column=Column(
+            String(20), nullable=False,
+            server_default=SaleType.IMMEDIATE.value,
+        ),
+    )
+    goods_delivered: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default="1"),
+    )
+    status: PaymentStatus = Field(
+        default=PaymentStatus.PAID,
+        sa_column=Column(
+            String(20), nullable=False,
+            server_default=PaymentStatus.PAID.value,
+        ),
+    )
+    due_date: date | None = Field(
+        default=None,
+        sa_column=Column(nullable=True, index=True),
+    )
+
+    # ------------------------------------------------------------------
+    # Pricing currency (what the cashier quoted in)
+    # ------------------------------------------------------------------
+    sale_currency: Currency = Field(
+        sa_column=Column(String(3), nullable=False),
+    )
+    sale_total: Decimal = Field(
+        sa_column=Column(Numeric(19, 4), nullable=False),
+    )
+    sale_exchange_rate: Decimal | None = Field(
+        default=None,
+        sa_column=Column(Numeric(19, 6), nullable=True),
+    )
+
+    # ------------------------------------------------------------------
+    # Accounting base currency (always firm.country's base)
+    # ------------------------------------------------------------------
+    base_currency: Currency = Field(
+        sa_column=Column(String(3), nullable=False),
+    )
+    base_total: Decimal = Field(
+        sa_column=Column(Numeric(19, 4), nullable=False),
+    )
+    amount_paid_base: Decimal = Field(
+        default=Decimal("0.00"),
+        sa_column=Column(
+            Numeric(19, 4), nullable=False, server_default="0",
+        ),
+    )
+    balance_due: Decimal = Field(
+        sa_column=Column(Numeric(19, 4), nullable=False),
+    )
+
+    # ------------------------------------------------------------------
+    # Audit
+    # ------------------------------------------------------------------
+    prepared_by: str = Field(
+        sa_column=Column(String(200), nullable=False),
+    )
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+    # ------------------------------------------------------------------
+    # Relationships
+    # ------------------------------------------------------------------
+    branch: "Branch" = Relationship(back_populates="receipts")
+    firm: "Firm" = Relationship(back_populates="receipts")
+    payment_method: "FirmPaymentMethod" = Relationship(
+        back_populates="receipts",
+    )
+    payments: list["ReceiptPayment"] = Relationship(
+        back_populates="receipt",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    items: list["ReceiptItem"] = Relationship(
+        back_populates="receipt",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+
+
+# =============================================================================
+# RECEIPT ITEM — a line on a quick sale
+# =============================================================================
+
+class ReceiptItem(SQLModel, table=True):
+    """
+    A single line item on a Receipt.
+
+    Used by quick sales (bulk walk-in). The parent `Receipt` can
+    have one or many items.
+
+    Each item carries its own currency and exchange rate because
+    a quick sale can mix currencies (Liberia: some items priced in
+    USD, some in LRD — cashier records both).
+
+    Line totals are frozen at creation. Never recomputed on read —
+    the parent receipt's `base_total` must equal the sum of
+    `line_total_base` across all its items.
+    """
+
+    __tablename__ = "receipt_items"
+
+    id: int | None = Field(default=None, primary_key=True)
+
+    receipt_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("receipts.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+
+    # Free-text item name. If you later introduce a `products`
+    # catalogue, add:
+    #   product_id: int | None = Field(
+    #       default=None,
+    #       sa_column=Column(
+    #           Integer,
+    #           ForeignKey("products.id", ondelete="SET NULL"),
+    #           nullable=True,
+    #           index=True,
+    #       ),
+    #   )
+    item_name: str = Field(
+        sa_column=Column(String(150), nullable=False, index=True),
+    )
+    quantity: int = Field(
+        default=1,
+        sa_column=Column(Integer, nullable=False, server_default="1"),
+    )
+
+    unit_price: Decimal = Field(
+        sa_column=Column(Numeric(19, 4), nullable=False),
+    )
+    item_currency: Currency = Field(
+        sa_column=Column(String(3), nullable=False),
+    )
+    exchange_rate: Decimal | None = Field(
+        default=None,
+        sa_column=Column(Numeric(19, 6), nullable=True),
+    )
+
+    # Frozen line totals
+    line_total_foreign: Decimal = Field(
+        sa_column=Column(Numeric(19, 4), nullable=False),
+    )
+    line_total_base: Decimal = Field(
+        sa_column=Column(Numeric(19, 4), nullable=False),
+    )
+
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    # Relationships
+    receipt: "Receipt" = Relationship(back_populates="items")
+
+#old
+
+
+
+
 """Receipt schemas."""
 
 from datetime import date, datetime
