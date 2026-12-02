@@ -1,3 +1,10 @@
+def to_layaway_list(
+    receipts: list[Receipt] | tuple[Receipt, ...],
+) -> list[LayawayListItemRead]:
+    return [to_layaway_list_item(r) for r in receipts]
+
+
+
 from api.receipts.schemas import (
     LayawayListItemRead,
     FirmLayawayListItemRead,
