@@ -1,3 +1,22 @@
+all receipts should allowed multi line entry
+
+class ReceiptItemInput(SQLModel):
+    item_name: str                          # e.g., "iPhone X", "Samsung A54"
+    quantity: int = 1
+    unit_price: Decimal                     # e.g., 200.00 or 300.00
+    item_currency: Currency | None = None   # Optional: defaults to org.base_currency ("USD"), or "LRD"
+
+
+class ReceiptCreate(SQLModel):
+    organization_id: uuid.UUID
+    customer_id: uuid.UUID | None = None
+    sale_type: SaleType = SaleType.IMMEDIATE
+    daily_exchange_rate: Decimal | None = None  # Required if any item or payment is in LRD
+    due_date: date | None = None
+    items: list[ReceiptItemInput]               # Multiple lines on one receipt!
+    initial_payment: InitialPaymentInput
+
+
 # =============================================================================
 # QUICK SALE — POST /firms/{fs}/branches/{bs}/receipts/quick-sale
 # =============================================================================
