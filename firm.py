@@ -1,3 +1,115 @@
+from api.receipts.schemas import (
+    LayawayListItemRead,
+    FirmLayawayListItemRead,
+    PaymentDateRead,
+    PaymentDatesRead,
+)
+
+
+# =============================================================================
+# LAYAWAY / PAYMENT DATE BUILDERS
+# =============================================================================
+
+def to_payment_dates_read(
+    receipt: Receipt,
+) -> PaymentDatesRead:
+    """
+    Build the `payment_dates` block for a layaway / installment.
+
+    Requires `receipt.payments` to be already loaded — the caller
+    does `await db.refresh(receipt, ["payments"])` before calling.
+    """
+    dates = [
+        PaymentDateRead.model_validate(p)
+        for p in (receipt.payments or [])
+    ]
+    # Order chronologically
+    dates.sort(key=lambda d: d.created_at)
+    return PaymentDatesRead(
+        receipt_number=receipt.receipt_number,
+        total_payments=len(dates),
+        dates=dates,
+    )
+
+
+def to_layaway_list_item(receipt: Receipt) -> LayawayListItemRead:
+    """Compact layaway row for the branch list."""
+    return LayawayListItemRead(
+        updated_at=receipt.updated_at,
+        invoice_no=receipt.receipt_number,
+        amount_paid=receipt.amount_paid_base,
+        balance_due=receipt.balance_due,
+    )
+
+
+def to_firm_layaway_list_item(
+    receipt: Receipt,
+    branch: Branch | None,
+) -> FirmLayawayListItemRead:
+    """Compact layaway row for the firm list — adds branch_no."""
+    return FirmLayawayListItemRead(
+        updated_at=receipt.updated_at,
+        invoice_no=receipt.receipt_number,
+        amount_paid=receipt.amount_paid_base,
+        balance_due=receipt.balance_due,
+        branch_no=branch.branch_no if branch else "—",
+    )
+
+
+def to_layaway_read(
+    receipt: Receipt,
+    *,
+    branch: Branch | None,
+) -> LayawayRead:
+    """Full layaway detail keyed by invoice_no."""
+    return LayawayRead(
+        updated_at=receipt.updated_at,
+        invoice_no=receipt.receipt_number,
+        branch_no=branch.branch_no if branch else None,
+        customer_phone_number=receipt.customer_phone,
+        customer_fullname=receipt.customer_fullname,
+        base_currency=receipt.base_currency,
+        base_total=receipt.base_total,
+        total_paid=receipt.amount_paid_base,
+        balance_due=receipt.balance_due,
+        status=receipt.status,
+        goods_delivered=receipt.goods_delivered,
+        due_date=receipt.due_date,
+        items=[
+            to_receipt_item_read(i) for i in (receipt.items or [])
+        ],
+        payment_dates=to_payment_dates_read(receipt),
+    )
+
+
+def to_installment_read(
+    receipt: Receipt,
+    *,
+    branch: Branch | None,
+) -> InstallmentRead:
+    """Full installment detail keyed by receipt_no."""
+    return InstallmentRead(
+        updated_at=receipt.updated_at,
+        receipt_no=receipt.receipt_number,
+        branch_no=branch.branch_no if branch else None,
+        customer_phone_number=receipt.customer_phone,
+        customer_fullname=receipt.customer_fullname,
+        base_currency=receipt.base_currency,
+        base_total=receipt.base_total,
+        total_paid=receipt.amount_paid_base,
+        balance_due=receipt.balance_due,
+        status=receipt.status,
+        due_date=receipt.due_date,
+        items=[
+            to_receipt_item_read(i) for i in (receipt.items or [])
+        ],
+        payment_dates=to_payment_dates_read(receipt),
+    )
+
+
+
+
+#end
 # =============================================================================
 # PAYMENT DATES (used by layaway + installment statements)
 # =============================================================================
