@@ -1,3 +1,9 @@
+read_receipt_per_branch will now returns 
+created_at,receipt_number,total_paid
+
+list_receipt_per_firm now returns 
+created_at,branch_no,receipt_number total_paid
+
 all receipts should allowed multi line entry
 
 class ReceiptItemInput(SQLModel):
