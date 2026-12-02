@@ -1,3 +1,193 @@
+# =============================================================================
+# PAYMENT DATES (used by layaway + installment statements)
+# =============================================================================
+
+class PaymentDateRead(BaseModel):
+    """One payment timestamp on a receipt."""
+    model_config = ConfigDict(from_attributes=True)
+
+    payment_slip_number: str
+    amount_base: Decimal
+    payment_currency: Currency
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("amount_base")
+    def serialize_amount(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class PaymentDatesRead(BaseModel):
+    """All payment dates recorded on a receipt."""
+    receipt_number: str
+    total_payments: int
+    dates: list[PaymentDateRead]
+
+
+# =============================================================================
+# PER-BRANCH LIST — now includes layaways
+# =============================================================================
+
+class LayawayListItemRead(BaseModel):
+    """
+    Compact row for a layaway in a branch list.
+
+    A layaway = a `Receipt` with `sale_type == LAYAWAY`.
+    Shows how much has been paid vs. what's still owed.
+    """
+    updated_at: datetime
+    invoice_no: str          # = receipt_number
+    amount_paid: Decimal
+    balance_due: Decimal
+
+    @field_serializer("amount_paid", "balance_due")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class BranchReceiptListRead(BaseModel):
+    """
+    Receipts for a branch, split into three groups.
+
+    - `receipts`: immediate + credit sales (single compact rows)
+    - `receipt_items`: NOT a per-item row — every receipt here has
+      items under `receipt.items`, but the list view only needs
+      the receipt summary. The name reflects the caller's intent
+      ("I sold these items"), not the join. Uses the same
+      `ReceiptListItemRead` as before.
+    - `layaways`: only receipts where sale_type == LAYAWAY, in the
+      `LayawayListItemRead` shape.
+    """
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+    branch_id: int
+    branch_no: str
+
+    receipts_total: int
+    receipt_items_total: int
+    layaways_total: int
+
+    receipts: list[ReceiptListItemRead]
+    receipt_items: list[ReceiptListItemRead]
+    layaways: list[LayawayListItemRead]
+
+
+# =============================================================================
+# PER-FIRM LIST — now includes layaways with branch_no
+# =============================================================================
+
+class FirmLayawayListItemRead(BaseModel):
+    """Compact layaway row for a firm-wide list."""
+    updated_at: datetime
+    invoice_no: str
+    amount_paid: Decimal
+    balance_due: Decimal
+    branch_no: str
+
+    @field_serializer("amount_paid", "balance_due")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class FirmReceiptListRead(BaseModel):
+    """
+    Firm-wide receipts, split into three groups.
+
+    Same shape as the branch version, plus `branch_no` on every row.
+    """
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+
+    receipts_total: int
+    receipt_items_total: int
+    layaways_total: int
+
+    receipts: list[FirmReceiptListItemRead]
+    receipt_items: list[FirmReceiptListItemRead]
+    layaways: list[FirmLayawayListItemRead]
+
+
+# =============================================================================
+# SINGLE LAYAWAY DETAIL
+# =============================================================================
+
+class LayawayRead(BaseModel):
+    """
+    Full layaway detail, keyed by invoice_no.
+
+    Includes:
+        - items — what was bought
+        - payment_dates — every payment made (timestamp + amount)
+        - running balance
+    """
+    updated_at: datetime
+    invoice_no: str
+    branch_no: str | None = None
+
+    customer_phone_number: str
+    customer_fullname: str
+
+    base_currency: Currency
+    base_total: Decimal
+    total_paid: Decimal
+    balance_due: Decimal
+
+    status: PaymentStatus
+    goods_delivered: bool
+    due_date: date | None = None
+
+    items: list[ReceiptItemRead] = []
+    payment_dates: PaymentDatesRead
+
+
+# =============================================================================
+# SINGLE INSTALLMENT (CREDIT SALE) DETAIL
+# =============================================================================
+
+class InstallmentRead(BaseModel):
+    """
+    Full credit-sale detail, keyed by receipt_no.
+
+    Structurally similar to LayawayRead but the label reflects that
+    goods were already delivered — the customer owes a debt, not a
+    deposit waiting on goods.
+    """
+    updated_at: datetime
+    receipt_no: str
+    branch_no: str | None = None
+
+    customer_phone_number: str
+    customer_fullname: str
+
+    base_currency: Currency
+    base_total: Decimal
+    total_paid: Decimal
+    balance_due: Decimal
+
+    status: PaymentStatus
+    due_date: date | None = None
+
+    items: list[ReceiptItemRead] = []
+    payment_dates: PaymentDatesRead
+
+
+# =============================================================================
+# PAYMENT RESPONSE (layaway and installment share this)
+# =============================================================================
+
+class RecordLayawayPaymentResponse(BaseModel):
+    message: str
+    layaway: LayawayRead
+
+
+class RecordInstallmentPaymentResponse(BaseModel):
+    message: str
+    installment: InstallmentRead
+
+
+
 
 # =============================================================================
 # READ — LIST (per branch)
