@@ -1,3 +1,366 @@
+#latest for read_firm and branch
+# api/receipts/schemas.py
+
+class BranchReceiptListRead(BaseModel):
+    """
+    Receipts for a branch, split into three sale types.
+
+    - `immediate_sales`: paid-in-full sales (customer walked out with goods)
+    - `credit_sales`: partial deposit, goods delivered, balance owed
+    - `layaways`: partial deposit, goods held until balance hits 0
+    """
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+    branch_id: int
+    branch_no: str
+
+    immediate_sales_total: int
+    credit_sales_total: int
+    layaways_total: int
+
+    immediate_sales: list[ReceiptListItemRead]
+    credit_sales: list[ReceiptListItemRead]
+    layaways: list[LayawayListItemRead]
+
+
+class FirmReceiptListRead(BaseModel):
+    """Firm-wide receipts, split into three sale types."""
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+
+    immediate_sales_total: int
+    credit_sales_total: int
+    layaways_total: int
+
+    immediate_sales: list[FirmReceiptListItemRead]
+    credit_sales: list[FirmReceiptListItemRead]
+    layaways: list[FirmLayawayListItemRead]
+
+async def read_receipt_per_branch(
+    firm_slug: str,
+    branch_slug: str,
+    db: AsyncSession,
+    current_user: ReadUser,
+    skip: int = 0,
+    limit: int = 100,
+) -> BranchReceiptListRead:
+    """
+    List a branch's receipts, split into three sale types.
+
+    - `immediate_sales`: customers who paid in full and took goods
+    - `credit_sales`: customers who paid partial and took goods
+    - `layaways`: customers who paid partial and left goods with you
+
+    Pagination applies to the union — the three buckets reflect
+    whatever rows the current page returned.
+    """
+    guard_user_state(current_user)
+
+    firm = await get_firm_by_slug(db, firm_slug)
+    if firm is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Firm '{firm_slug}' not found",
+        )
+    fid = firm_id_of(firm)
+    firm = await require_firm_access(
+        db, firm_id=fid, current_user=current_user,
+    )
+
+    branch = await get_branch_by_firm_and_slug(
+        db, firm_id=fid, branch_slug=branch_slug,
+    )
+    assert branch is not None
+    bid = branch_id_of(branch)
+
+    try:
+        result = await db.execute(
+            select(Receipt)
+            .where(col(Receipt.branch_id) == bid)
+            .order_by(col(Receipt.created_at).desc())
+            .offset(skip)
+            .limit(limit)
+        )
+        receipts = list(result.scalars().all())
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load receipts for branch_id=%s", bid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load receipts. Please try again.",
+        ) from exc
+
+    # ------------------------------------------------------------------
+    # Bucket by sale_type — three mutually exclusive groups
+    # ------------------------------------------------------------------
+    immediate_sales: list[Receipt] = []
+    credit_sales: list[Receipt] = []
+    layaways: list[Receipt] = []
+
+    for r in receipts:
+        if r.sale_type == SaleType.IMMEDIATE:
+            immediate_sales.append(r)
+        elif r.sale_type == SaleType.CREDIT_SALE:
+            credit_sales.append(r)
+        elif r.sale_type == SaleType.LAYAWAY:
+            layaways.append(r)
+
+    return BranchReceiptListRead(
+        firm_id=fid,
+        firm_name=firm.name,
+        firm_slug=firm.slug,
+        branch_id=bid,
+        branch_no=branch.branch_no,
+        immediate_sales_total=len(immediate_sales),
+        credit_sales_total=len(credit_sales),
+        layaways_total=len(layaways),
+        immediate_sales=to_receipt_list(immediate_sales),
+        credit_sales=to_receipt_list(credit_sales),
+        layaways=to_layaway_list(layaways),
+    )
+
+async def list_receipt_per_firm(
+    firm_slug: str,
+    db: AsyncSession,
+    current_user: ReadUser,
+    skip: int = 0,
+    limit: int = 100,
+) -> FirmReceiptListRead:
+    """Firm-wide receipts, split into three sale types."""
+    guard_user_state(current_user)
+
+    firm = await get_firm_by_slug(db, firm_slug)
+    if firm is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Firm '{firm_slug}' not found",
+        )
+    fid = firm_id_of(firm)
+    firm = await require_firm_access(
+        db, firm_id=fid, current_user=current_user,
+    )
+
+    try:
+        result = await db.execute(
+            select(Receipt)
+            .where(col(Receipt.firm_id) == fid)
+            .order_by(col(Receipt.created_at).desc())
+            .offset(skip)
+            .limit(limit)
+        )
+        receipts = list(result.scalars().all())
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load receipts for firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load receipts. Please try again.",
+        ) from exc
+
+    # Batch-load branches
+    branch_ids = {r.branch_id for r in receipts}
+    branches_by_id: dict[int, Branch] = {}
+    if branch_ids:
+        try:
+            rows = await db.execute(
+                select(Branch).where(col(Branch.id).in_(branch_ids))
+            )
+            branches_by_id = {
+                branch_id_of(b): b for b in rows.scalars().all()
+            }
+        except Exception:
+            logger.exception(
+                "Failed to batch-load branches for firm_id=%s", fid,
+            )
+
+    # ------------------------------------------------------------------
+    # Bucket by sale_type — three mutually exclusive groups
+    # ------------------------------------------------------------------
+    immediate_sales: list[Receipt] = []
+    credit_sales: list[Receipt] = []
+    layaways: list[Receipt] = []
+
+    for r in receipts:
+        if r.sale_type == SaleType.IMMEDIATE:
+            immediate_sales.append(r)
+        elif r.sale_type == SaleType.CREDIT_SALE:
+            credit_sales.append(r)
+        elif r.sale_type == SaleType.LAYAWAY:
+            layaways.append(r)
+
+    return FirmReceiptListRead(
+        firm_id=fid,
+        firm_name=firm.name,
+        firm_slug=firm.slug,
+        immediate_sales_total=len(immediate_sales),
+        credit_sales_total=len(credit_sales),
+        layaways_total=len(layaways),
+        immediate_sales=to_firm_receipt_list(
+            immediate_sales, branches_by_id,
+        ),
+        credit_sales=to_firm_receipt_list(
+            credit_sales, branches_by_id,
+        ),
+        layaways=[
+            to_firm_layaway_list_item(r, branches_by_id.get(r.branch_id))
+            for r in layaways
+        ],
+    )
+
+
+# api/receipts/schemas.py
+
+class CashReceiptRead(BaseModel):
+    """
+    Full immediate-sale detail, keyed by receipt_no.
+
+    Immediate sales are complete at creation — no balance, no
+    pending payments. The response shows what was sold, what was
+    paid, and the payment date. Useful as a reprint source.
+    """
+    created_at: datetime
+    updated_at: datetime
+    receipt_no: str
+    branch_no: str | None = None
+
+    customer_phone_number: str
+    customer_fullname: str
+
+    base_currency: Currency
+    base_total: Decimal
+    total_paid: Decimal
+    balance_due: Decimal       # always 0 for immediate sales
+
+    status: PaymentStatus
+    goods_delivered: bool       # always True for immediate sales
+
+    items: list[ReceiptItemRead] = []
+    payment_dates: PaymentDatesRead
+
+
+# api/receipts/logics.py
+
+async def read_cash_receipt(
+    firm_slug: str,
+    receipt_no: str,
+    db: AsyncSession,
+    current_user: ReadUser,
+) -> CashReceiptRead:
+    """
+    Full immediate-sale detail by receipt_no.
+
+    Refused if the receipt is not an IMMEDIATE sale. Immediate
+    sales are paid in full at creation — no installments, no
+    balances. This endpoint serves as the reprint/audit view for
+    completed cash sales.
+    """
+    guard_user_state(current_user)
+
+    firm = await get_firm_by_slug(db, firm_slug)
+    if firm is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Firm '{firm_slug}' not found",
+        )
+    fid = firm_id_of(firm)
+    firm = await require_firm_access(
+        db, firm_id=fid, current_user=current_user,
+    )
+
+    receipt = await get_receipt_by_number(db, receipt_no)
+    if receipt is None or receipt.firm_id != fid:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Receipt '{receipt_no}' not found for this firm.",
+        )
+
+    if receipt.sale_type != SaleType.IMMEDIATE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Receipt '{receipt_no}' is a "
+                f"{receipt.sale_type.value}, not an Immediate sale."
+            ),
+        )
+
+    try:
+        await db.refresh(receipt, ["items", "payments"])
+    except Exception:
+        logger.exception(
+            "Failed to load cash receipt relations for %s", receipt_no,
+        )
+
+    branch = await db.get(Branch, receipt.branch_id)
+
+    return to_cash_receipt_read(receipt, branch=branch)
+
+
+# api/receipts/builders.py
+
+def to_cash_receipt_read(
+    receipt: Receipt,
+    *,
+    branch: Branch | None,
+) -> CashReceiptRead:
+    """Full immediate-sale detail keyed by receipt_no."""
+    return CashReceiptRead(
+        created_at=receipt.created_at,
+        updated_at=receipt.updated_at,
+        receipt_no=receipt.receipt_number,
+        branch_no=branch.branch_no if branch else None,
+        customer_phone_number=receipt.customer_phone,
+        customer_fullname=receipt.customer_fullname,
+        base_currency=receipt.base_currency,
+        base_total=receipt.base_total,
+        total_paid=receipt.amount_paid_base,
+        balance_due=receipt.balance_due,
+        status=receipt.status,
+        goods_delivered=receipt.goods_delivered,
+        items=[
+            to_receipt_item_read(i) for i in (receipt.items or [])
+        ],
+        payment_dates=to_payment_dates_read(receipt),
+    )
+
+
+
+# api/receipts/routes.py
+
+@router.get(
+    "/firms/{firm_slug}/cash-receipts/{receipt_no}",
+    response_model=CashReceiptRead,
+    summary="Get an immediate-sale receipt by receipt number",
+)
+async def cash_receipt_detail(
+    firm_slug: str,
+    receipt_no: str,
+    db: DBDep,
+    current_user: CurrentUser,
+):
+    return await read_cash_receipt(
+        firm_slug=firm_slug,
+        receipt_no=receipt_no,
+        db=db,
+        current_user=current_user,
+    )
+
+
+#end
+
+
+
+
+
+
+
+
+
+
+
 """Receipt schemas."""
 
 from datetime import date, datetime
