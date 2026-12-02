@@ -4,6 +4,146 @@ def to_layaway_list(
     return [to_layaway_list_item(r) for r in receipts]
 
 
+#start
+"""Receipt builders — pure assembly, no DB, no HTTP."""
+
+from api.core.media import resolve_logo_url
+from api.models.firm import Branch, Firm
+from api.models.firm_payment_method import FirmPaymentMethod
+from api.models.receipts import Receipt, ReceiptItem, ReceiptPayment
+from api.receipts.schemas import (
+    FirmReceiptListItemRead,
+    ReceiptItemRead,
+    ReceiptListItemRead,
+    ReceiptPaymentRead,
+    ReceiptRead,
+)
+
+
+# =============================================================================
+# LEAF BUILDERS
+# =============================================================================
+
+def to_receipt_item_read(item: ReceiptItem) -> ReceiptItemRead:
+    return ReceiptItemRead.model_validate(item)
+
+
+def to_receipt_payment_read(
+    payment: ReceiptPayment,
+    *,
+    payment_method_name: str | None = None,
+) -> ReceiptPaymentRead:
+    read = ReceiptPaymentRead.model_validate(payment)
+    if payment_method_name is not None:
+        read.payment_method_name = payment_method_name
+    return read
+
+
+# =============================================================================
+# FULL RECEIPT
+# =============================================================================
+
+def to_receipt_read(
+    receipt: Receipt,
+    *,
+    firm: Firm | None = None,
+    branch: Branch | None = None,
+    payment_method: FirmPaymentMethod | None = None,
+    payment_methods_by_id: dict[int, FirmPaymentMethod] | None = None,
+) -> ReceiptRead:
+    """
+    Assemble the full ReceiptRead.
+
+    `payment_methods_by_id` is used to resolve each installment's
+    `payment_method_name`. When omitted, only the receipt's own
+    payment method is resolved (from the `payment_method` arg).
+    """
+    read = ReceiptRead.model_validate(receipt)
+
+    if firm is not None:
+        read.firm_name = firm.name
+        read.firm_logo_url = resolve_logo_url(firm.firm_logo_key)
+
+    if branch is not None:
+        read.branch_no = branch.branch_no
+
+    if payment_method is not None:
+        read.payment_method_name = payment_method.name
+
+    # Payments — resolve each method's display name
+    payment_reads: list[ReceiptPaymentRead] = []
+    for p in (receipt.payments or []):
+        name = None
+        if payment_methods_by_id is not None:
+            pm = payment_methods_by_id.get(p.payment_method_id)
+            name = pm.name if pm else None
+        payment_reads.append(
+            to_receipt_payment_read(p, payment_method_name=name)
+        )
+    read.payments = payment_reads
+
+    # Items
+    read.items = [
+        to_receipt_item_read(i) for i in (receipt.items or [])
+    ]
+
+    return read
+
+
+# =============================================================================
+# COMPACT LIST ITEMS
+# =============================================================================
+
+def to_receipt_list_item(receipt: Receipt) -> ReceiptListItemRead:
+    """
+    Compact row for a branch's receipt list.
+
+    `total_paid` is the amount already received (in base currency),
+    not the receipt total — so a partially paid credit sale shows
+    what's been collected so far.
+    """
+    return ReceiptListItemRead(
+        receipt_number=receipt.receipt_number,
+        created_at=receipt.created_at,
+        total_paid=receipt.amount_paid_base,
+        status=receipt.status,
+        is_bulk_daily_sale=receipt.is_bulk_daily_sale,
+    )
+
+
+def to_receipt_list(
+    receipts: list[Receipt] | tuple[Receipt, ...],
+) -> list[ReceiptListItemRead]:
+    return [to_receipt_list_item(r) for r in receipts]
+
+
+def to_firm_receipt_list_item(
+    receipt: Receipt,
+    branch: Branch | None,
+) -> FirmReceiptListItemRead:
+    """Compact row for a firm-wide list — adds branch_no."""
+    return FirmReceiptListItemRead(
+        receipt_number=receipt.receipt_number,
+        branch_no=branch.branch_no if branch else "—",
+        created_at=receipt.created_at,
+        total_paid=receipt.amount_paid_base,
+        status=receipt.status,
+        is_bulk_daily_sale=receipt.is_bulk_daily_sale,
+    )
+
+
+def to_firm_receipt_list(
+    receipts: list[Receipt] | tuple[Receipt, ...],
+    branches_by_id: dict[int, Branch],
+) -> list[FirmReceiptListItemRead]:
+    return [
+        to_firm_receipt_list_item(r, branches_by_id.get(r.branch_id))
+        for r in receipts
+    ]
+
+
+#end
+
 
 from api.receipts.schemas import (
     LayawayListItemRead,
