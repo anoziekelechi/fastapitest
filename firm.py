@@ -1,4 +1,14 @@
 # api/receipts/builders.py
+# does def to_layaway_list_item_detail dreplaces ef to_layaway_list_item 
+
+def to_layaway_list_item(receipt: Receipt) -> LayawayListItemRead:
+    #Arguments missing for parameters "created_at", "branch_no", "receipt_no",
+    return LayawayListItemRead(
+        updated_at=receipt.updated_at,
+        invoice_no=receipt.receipt_number,
+        amount_paid=receipt.amount_paid_base,
+        balance_due=receipt.balance_due,
+    )
 
 def to_layaway_list_item_detail(
     receipt: Receipt,
@@ -13,6 +23,12 @@ def to_layaway_list_item_detail(
         amount_paid=receipt.amount_paid_base,
         balance_due=receipt.balance_due,
     )
+
+
+def to_layaway_list(
+    receipts: list[Receipt] | tuple[Receipt, ...],
+) -> list[LayawayListItemRead]:
+    return [to_layaway_list_item(r) for r in receipts]
 
 
 
