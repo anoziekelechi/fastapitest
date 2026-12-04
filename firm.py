@@ -1,5 +1,31 @@
+def _build_item_rows(
+    
+)
+rows.append(
+            ReceiptItem(
+                item_name=item.item_name,
+                quantity=item.quantity,
+                unit_price=item.unit_price,
+                item_currency=item_currency,
+                exchange_rate=item_rate,
+                line_total_foreign=line_foreign,
+                line_total_base=line_base,
+            )
+        )#Argument missing for parameter "receipt_id
 
 
+
+def _apply_payment(
+    
+)
+payment = ReceiptPayment(
+        receipt_id=receipt_id_of(receipt),
+        payment_method_id=payment_method.id,
+        amount_base=amount_base,
+        payment_currency=payment_currency,
+        exchange_rate=exchange_rate,
+        amount_foreign=paid_foreign,
+    )#Argument of type "int | None" cannot be assigned to parameter "payment_method_id" of type "int" in function "__init__"
 
 """Receipt builders — pure assembly, no DB, no HTTP."""
 
