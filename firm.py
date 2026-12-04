@@ -1,3 +1,78 @@
+class LayawayRead(BaseModel):
+    """
+    Full layaway detail.
+
+    Keyed by `receipt_no` — the same underlying column that was
+    previously labeled `invoice_no` in the UI. `receipt_no` is what
+    the API uses everywhere; the frontend can display it as
+    "Invoice #..." if the UX still calls it that.
+    """
+    created_at: datetime
+    receipt_no: str
+    branch_no: str | None = None
+
+    customer_phone_number: str
+    customer_fullname: str
+
+    base_currency: Currency
+    total: Decimal              # receipt.base_total
+    amount_paid: Decimal        # receipt.amount_paid_base
+    balance_due: Decimal
+
+    delivered: bool             # receipt.goods_delivered
+    status: PaymentStatus
+    due_date: date | None = None
+
+    items: list[ReceiptItemRead] = []
+    payment_dates: PaymentDatesRead
+
+    @field_serializer("total", "amount_paid", "balance_due")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+
+
+
+class LayawayListItemRead(BaseModel):
+    """Compact row for a layaway in the firm-wide layaway list."""
+    created_at: datetime
+    branch_no: str
+    receipt_no: str
+    total: Decimal
+    amount_paid: Decimal
+    balance_due: Decimal
+
+    @field_serializer("total", "amount_paid", "balance_due")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class LayawayListRead(BaseModel):
+    """Firm-wide layaway list — no pagination per bucket, no sale-type split."""
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+    base_currency: Currency
+    total_count: int
+    open_count: int             # balance_due > 0
+    closed_count: int           # balance_due == 0
+    layaways: list[LayawayListItemRead]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 """Receipt helpers — pure math, no DB, no HTTP."""
 
 from decimal import Decimal, ROUND_HALF_UP
