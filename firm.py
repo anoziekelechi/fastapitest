@@ -1,28 +1,3 @@
-def to_layaway_read(
-    receipt: Receipt,
-    *,
-    branch: Branch | None,
-) -> LayawayRead:
-    return LayawayRead(
-        created_at=receipt.created_at,
-        receipt_no=receipt.receipt_number,
-        branch_no=branch.branch_no if branch else None,
-        customer_phone_number=receipt.customer_phone,
-        customer_fullname=receipt.customer_fullname,
-        base_currency=receipt.base_currency,
-        total=receipt.base_total,
-        amount_paid=receipt.amount_paid_base,
-        balance_due=receipt.balance_due,
-        delivered=receipt.goods_delivered,
-        status=receipt.status,
-        due_date=receipt.due_date,
-        items=[
-            to_receipt_item_read(i) for i in (receipt.items or [])
-        ],
-        payment_dates=to_payment_dates_read(receipt),
-    )
-
-
 
 
 
