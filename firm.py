@@ -1,38 +1,3 @@
-# api/receipts/builders.py
-# does def to_layaway_list_item_detail dreplaces ef to_layaway_list_item 
-
-def to_layaway_list_item(receipt: Receipt) -> LayawayListItemRead:
-    #Arguments missing for parameters "created_at", "branch_no", "receipt_no",
-    return LayawayListItemRead(
-        updated_at=receipt.updated_at,
-        invoice_no=receipt.receipt_number,
-        amount_paid=receipt.amount_paid_base,
-        balance_due=receipt.balance_due,
-    )
-
-def to_layaway_list_item_detail(
-    receipt: Receipt,
-    branch: Branch | None,
-) -> LayawayListItemRead:
-    """Compact row for the layaway list."""
-    return LayawayListItemRead(
-        created_at=receipt.created_at,
-        branch_no=branch.branch_no if branch else "—",
-        receipt_no=receipt.receipt_number,
-        total=receipt.base_total,
-        amount_paid=receipt.amount_paid_base,
-        balance_due=receipt.balance_due,
-    )
-
-
-def to_layaway_list(
-    receipts: list[Receipt] | tuple[Receipt, ...],
-) -> list[LayawayListItemRead]:
-    return [to_layaway_list_item(r) for r in receipts]
-
-
-
-
 
 
 
