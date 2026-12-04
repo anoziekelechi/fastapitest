@@ -6,40 +6,10 @@
 
 
 
-# =============================================================================
-# READ — single generic (any sale_type)
-# =============================================================================
-
-async def read_single_receipt(
-    receipt_number: str,
-    db: AsyncSession,
-    current_user: ReadUser,
-) -> ReceiptRead:
-    receipt, firm, branch = await _load_owned_receipt(
-        receipt_number, db, current_user,
-    )
-
-    try:
-        await db.refresh(receipt, ["payments", "items"])
-    except Exception:
-        logger.exception(
-            "Failed to load relations for receipt=%s", receipt_number,
-        )
-
-    methods_by_id = await _load_all_payment_methods_for_receipt(
-        receipt, db,
-    )
-    primary_method = methods_by_id.get(receipt.payment_method_id)
-
-    return to_receipt_read(
-        receipt,
-        firm=firm,
-        branch=branch,
-        payment_method=primary_method,
-        payment_methods_by_id=methods_by_id,
-    )
 
 
+can we do something like 
+export branch_receipt_csv and export_firm_receipt_csv: by Salestype,Immediate,layway,credits
 # =============================================================================
 # CSV EXPORTS
 # =============================================================================
