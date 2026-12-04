@@ -1,4 +1,20 @@
-
+return FirmReceiptListRead(
+    firm_id=fid,
+    firm_name=firm.name,
+    firm_slug=firm.slug,
+    immediate_sales_total=len(immediate_sales),
+    credit_sales_total=len(credit_sales),
+    layaways_total=len(layaways),
+    immediate_sales=to_firm_receipt_list(
+        immediate_sales, branches_by_id,
+    ),
+    credit_sales=to_firm_receipt_list(
+        credit_sales, branches_by_id,
+    ),
+    layaways=to_layaway_list(
+        layaways, branches_by_id,      # <-- pass the map
+    ),
+)
 
 """Receipt business logic."""
 
