@@ -764,15 +764,290 @@ async def pay_debt(
         current_user=current_user,
     )
 
-
-
-
-
-
 class DebtorPaymentCreate(BaseModel) do we still need this
 since our InstallmentCreate already records our debtors 
 also can we have a dedicated function that check if firm has active subscription 
 for service before allowing them to access it like receipt we have just designed 
 and debtors tracking just as we have guard to check firm access so if firm dont have access to it and try to 
 access the service we raise error
+
+
+
+
+#updated 
+
+class ServiceCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(
+        ...,
+        min_length=2,
+        max_length=50,
+        pattern=r"^[a-z][a-z0-9_-]*$",
+        description=(
+            "Stable internal identifier. Lowercase, alphanumeric "
+            "with hyphens or underscores. Cannot be changed later."
+        ),
+    )
+    name: str = Field(..., min_length=2, max_length=50)
+    description: str = Field(..., min_length=10, max_length=2000)
+    trial_days: int = Field(default=30, ge=0, le=365)
+
+
+class ServiceUpdate(BaseModel):
+    """
+    Update a service.
+
+    Note: `code` and `slug` are intentionally NOT here.
+        - `code` is the stable identity the application references.
+          Renaming it would break every feature gate in the system.
+        - `slug` is derived from `name` at creation and used in URLs.
+          Changing it would break bookmarks and external links.
+    Renaming either requires a dedicated admin action (audited).
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(None, min_length=2, max_length=50)
+    description: str | None = Field(None, min_length=10, max_length=2000)
+    trial_days: int | None = Field(None, ge=0, le=365)
+    is_active: bool | None = None
+    # No `code`, no `slug`.
+
+
+
+class SubscriptionService(SQLModel, table=True):
+    __tablename__ = "subscription_services"
+
+    id: int | None = Field(default=None, primary_key=True)
+
+    # Stable identity — never editable after creation.
+    code: str = Field(
+        sa_column=Column(
+            String(50), nullable=False, unique=True, index=True,
+        ),
+    )
+
+    # Human-facing name — editable via admin UI.
+    name: str = Field(
+        sa_column=Column(String(50), nullable=False, unique=True, index=True),
+    )
+
+    # URL identifier — editable via admin UI.
+    slug: str = Field(
+        sa_column=Column(String(100), nullable=False, unique=True, index=True),
+    )
+
+    description: str = Field(sa_column=Column(Text, nullable=False))
+    service_logo_key: str | None = Field(
+        default=None,
+        sa_column=Column(String(500), nullable=True),
+    )
+    is_active: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default="true"),
+    )
+    trial_days: int = Field(
+        default=30,
+        sa_column=Column(Integer, nullable=False, server_default="30"),
+    )
+    ...
+
+
+
+
+# api/core/services.py
+
+"""
+Stable service codes.
+
+These match `SubscriptionService.code` values seeded in the database.
+They are immutable by design — if a service is renamed (display name
+or URL slug), the `code` stays the same, so these constants never
+need to change.
+"""
+
+RECEIPT_SERVICE_CODE = "receipt"
+DEBTORS_SERVICE_CODE = "debtors"
+
+
+
+
+# api/subscriptions/logics/access.py
+
+import logging
+from datetime import datetime
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col
+
+from api.models.subscription import (
+    Subscription,
+    SubscriptionService,
+)
+from api.subscriptions.logics.subscription import as_utc, utc_now
+
+
+logger = logging.getLogger(__name__)
+
+
+async def assert_firm_has_active_service(
+    db: AsyncSession,
+    firm_id: int,
+    service_slug: str,
+    *,
+    now: datetime | None = None,
+) -> Subscription:
+    """
+    Assert that a firm has active or trial access to a service.
+
+    "Active" means one of:
+        - Trial in progress: `is_on_trial=True` AND
+          `trial_ends_at > now` AND `is_active=True`.
+        - Paid subscription: `is_on_trial=False` AND
+          `subscription_ends_at > now` AND `is_active=True`.
+
+    Raises 403 with `X-Error-Code` so the frontend can branch:
+        - `subscription_required` → firm has no subscription for this service
+        - `subscription_expired`  → subscription exists but is past end date
+
+    Returns the Subscription row so callers can log or inspect
+    trial vs. paid status if needed.
+    """
+    if now is None:
+        now = utc_now()
+
+    normalized_slug = service_slug.strip().lower()
+
+    # ------------------------------------------------------------------
+    # 1. Resolve the service by slug
+    # ------------------------------------------------------------------
+    try:
+        service = (
+            await db.execute(
+                select(SubscriptionService).where(
+                    col(SubscriptionService.slug) == normalized_slug,
+                )
+            )
+        ).scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to resolve service slug=%s", normalized_slug,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to verify subscription. Please try again.",
+        ) from exc
+
+    if service is None or service.id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"This firm does not have access to '{service_slug}'. "
+                f"Subscribe to continue."
+            ),
+            headers={"X-Error-Code": "subscription_required"},
+        )
+
+    # ------------------------------------------------------------------
+    # 2. Load the firm's subscription for that service
+    # ------------------------------------------------------------------
+    try:
+        sub = (
+            await db.execute(
+                select(Subscription).where(
+                    col(Subscription.firm_id) == firm_id,
+                    col(Subscription.service_id) == service.id,
+                )
+            )
+        ).scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load subscription firm_id=%s service_id=%s",
+            firm_id, service.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to verify subscription. Please try again.",
+        ) from exc
+
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"This firm does not have access to '{service.name}'. "
+                f"Subscribe to continue."
+            ),
+            headers={"X-Error-Code": "subscription_required"},
+        )
+
+    # ------------------------------------------------------------------
+    # 3. Not globally active → expired / deactivated
+    # ------------------------------------------------------------------
+    if not sub.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"The firm's subscription to '{service.name}' is "
+                f"inactive. Reactivate to continue."
+            ),
+            headers={"X-Error-Code": "subscription_expired"},
+        )
+
+    # ------------------------------------------------------------------
+    # 4. Trial vs paid access window
+    # ------------------------------------------------------------------
+    if sub.is_on_trial:
+        if (
+            sub.trial_ends_at is None
+            or as_utc(sub.trial_ends_at) <= now
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"The free trial for '{service.name}' has ended. "
+                    f"Subscribe to continue."
+                ),
+                headers={"X-Error-Code": "subscription_expired"},
+            )
+        return sub
+
+    # Paid branch
+    if (
+        sub.subscription_ends_at is None
+        or as_utc(sub.subscription_ends_at) <= now
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"The subscription to '{service.name}' has expired. "
+                f"Renew to continue."
+            ),
+            headers={"X-Error-Code": "subscription_expired"},
+        )
+
+    return sub
+
+
+
+
+async def assert_firm_has_active_service(
+    db: AsyncSession,
+    firm_id: int,
+    service_code: str,
+    *,
+    now: datetime | None = None,
+) -> Subscription:
+    ...
+    service = (
+        await db.execute(
+            select(SubscriptionService).where(
+                col(SubscriptionService.code) == service_code.strip().lower(),
+            )
+        )
+    ).scalars().first()
+    ...
+
 
