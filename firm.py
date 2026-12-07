@@ -766,3 +766,13 @@ async def pay_debt(
 
 
 
+
+
+
+class DebtorPaymentCreate(BaseModel) do we still need this
+since our InstallmentCreate already records our debtors 
+also can we have a dedicated function that check if firm has active subscription 
+for service before allowing them to access it like receipt we have just designed 
+and debtors tracking just as we have guard to check firm access so if firm dont have access to it and try to 
+access the service we raise error
+
