@@ -1,4 +1,3 @@
-
 async def delete_branch(
     firm_slug: str,
     branch_slug: str,
@@ -25,13 +24,15 @@ async def delete_branch(
     bid = branch_id_of(branch)
     branch_no = branch.branch_no
 
+    # Snapshot the cascade count BEFORE the delete — once receipts are
+    # cascaded away, we can't count them.
     receipts_deleted = await count_receipts_for_branch(db, bid)
 
     try:
         await db.delete(branch)
         await db.flush()
+
     except IntegrityError as exc:
-        #
         try:
             await db.rollback()
         except Exception:
@@ -47,6 +48,7 @@ async def delete_branch(
                 f"referencing it."
             ),
         ) from exc
+
     except SQLAlchemyError as exc:
         try:
             await db.rollback()
@@ -66,6 +68,7 @@ async def delete_branch(
                 "Check its state if the database could not be recovered."
             ),
         ) from exc
+
     except Exception as exc:
         try:
             await db.rollback()
