@@ -1,28 +1,37 @@
-async def create_quick_sale(
+
+async def _record_balance_payment(
+    *,
     firm_slug: str,
-    branch_slug: str,
-    data: QuickSaleCreate,
+    receipt_no: str,
+    data: InstallmentCreate,
+    expected_sale_type: SaleType,
     db: AsyncSession,
     current_user: ReadUser,
-) -> dict:
+) -> tuple[Receipt, Firm, Branch, FirmPaymentMethod]:
     """
-    Record a bulk walk-in sale (no per-customer receipt issued).
+    Shared implementation for layaway / credit-sale balance payments.
 
-    Same write path as `create_receipt` with three differences:
-        - `is_bulk_daily_sale=True`
-        - Customer fields are optional (walk-in defaults)
-        - Always full payment (no credit / layaway)
+    Used by:
+        - record_layaway_payment    (expected_sale_type=LAYAWAY)
+        - record_installment_payment (expected_sale_type=CREDIT_SALE)
+        - record_debtor_payment     (expected_sale_type=CREDIT_SALE)
+
+    Both sale types are structurally identical at the payment layer:
+    money in → balance out → maybe release goods. The only difference
+    is which sale_type the caller expects — enforced here so the
+    wrappers stay thin.
 
     Gates:
-        - User state (account active)
+        - User state
         - Firm ownership/admin
-        - Firm state (not disabled)
         - Firm has active Receipt subscription (paid or trial)
+
+    Returns (receipt, firm, branch, payment_method) after commit + refresh.
     """
     guard_user_state(current_user)
 
     # ------------------------------------------------------------------
-    # 1. Firm + access + state
+    # 1. Firm + access
     # ------------------------------------------------------------------
     firm = await get_firm_by_slug(db, firm_slug)
     if firm is None:
@@ -34,52 +43,45 @@ async def create_quick_sale(
     firm = await require_firm_access(
         db, firm_id=fid, current_user=current_user,
     )
-    guard_firm_state(firm)
 
     # ------------------------------------------------------------------
     # 2. Subscription gate
     # ------------------------------------------------------------------
-    subscription = await assert_firm_has_active_service(
+    await assert_firm_has_active_service(
         db, firm_id=fid, service_code=RECEIPT_SERVICE_CODE,
     )
 
     # ------------------------------------------------------------------
-    # 3. Branch
+    # 3. Resolve receipt + enforce sale_type
     # ------------------------------------------------------------------
-    branch = await get_branch_by_firm_and_slug(
-        db, firm_id=fid, branch_slug=branch_slug,
-    )
-    assert branch is not None
-    bid = branch_id_of(branch)
-
-    # ------------------------------------------------------------------
-    # 4. Payment method
-    # ------------------------------------------------------------------
-    payment_method = await get_firm_payment_method_by_id(
-        db,
-        data.payment_method_id,
-        firm_country=firm.country,
-    )
-
-    # ------------------------------------------------------------------
-    # 5. Build item rows
-    # ------------------------------------------------------------------
-    item_rows, base_total, display_currency, receipt_rate = (
-        _build_item_rows(
-            raw_items=data.items,
-            firm=firm,
-            daily_exchange_rate=data.daily_exchange_rate,
+    receipt = await get_receipt_by_number(db, receipt_no)
+    if receipt is None or receipt.firm_id != fid:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Receipt '{receipt_no}' not found for this firm.",
         )
-    )
 
-    if base_total <= 0:
+    if receipt.sale_type != expected_sale_type:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Quick sale total must be greater than 0.",
+            detail=(
+                f"Receipt '{receipt_no}' is a "
+                f"{receipt.sale_type.value}, not a "
+                f"{expected_sale_type.value}."
+            ),
+        )
+
+    if receipt.status == PaymentStatus.PAID:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This {expected_sale_type.value} is already fully "
+                f"paid."
+            ),
         )
 
     # ------------------------------------------------------------------
-    # 6. Resolve payment currency + rate
+    # 4. Resolve payment currency + method
     # ------------------------------------------------------------------
     payment_currency, payment_rate = resolve_currency_and_rate(
         firm_country=firm.country,
@@ -89,66 +91,25 @@ async def create_quick_sale(
         context_label="payment",
     )
 
-    # ------------------------------------------------------------------
-    # 7. Prepare the parent receipt
-    # ------------------------------------------------------------------
-    product_name, total_qty, unit_price_placeholder = (
-        _summarize_items_for_parent(item_rows)
+    payment_method = await get_firm_payment_method_by_id(
+        db, data.payment_method_id, firm_country=firm.country,
     )
 
-    sale_total_display = (
-        base_total
-        if display_currency == firm.base_currency
-        else money(
-            sum(
-                (
-                    i.line_total_foreign
-                    for i in item_rows
-                    if i.item_currency == display_currency
-                ),
-                start=Decimal("0.00"),
-            )
-        )
+    # ------------------------------------------------------------------
+    # 5. Apply payment
+    # ------------------------------------------------------------------
+    amount_base = money(data.amount_base)
+    payment = _apply_payment(
+        receipt=receipt,
+        amount_base=amount_base,
+        payment_currency=payment_currency,
+        exchange_rate=payment_rate,
+        payment_method=payment_method,
     )
-
-    receipt = Receipt(
-        firm_id=fid,
-        branch_id=bid,
-        payment_method_id=data.payment_method_id,
-        is_bulk_daily_sale=True,
-        customer_fullname=data.customer_fullname or "Walk-in customer",
-        customer_email=data.customer_email,
-        customer_address=data.customer_address or "In-store",
-        customer_phone=data.customer_phone or "N/A",
-        product_name=product_name,
-        serial_number="N/A",
-        quantity=total_qty,
-        unit_price=unit_price_placeholder,
-        discount=Decimal("0.00"),
-        tax=Decimal("0.00"),
-        shipping=Decimal("0.00"),
-        subtotal=base_total,
-        net_total=base_total,
-        grand_total=base_total,
-        sale_type=SaleType.IMMEDIATE,
-        goods_delivered=True,
-        status=PaymentStatus.PAID,
-        due_date=None,
-        sale_currency=display_currency,
-        sale_total=sale_total_display,
-        sale_exchange_rate=receipt_rate,
-        base_currency=firm.base_currency,
-        base_total=base_total,
-        amount_paid_base=Decimal("0.00"),
-        balance_due=base_total,
-        prepared_by=current_user.email,
-    )
-
-    receipt.items = item_rows
-    db.add(receipt)
+    db.add(payment)
 
     # ------------------------------------------------------------------
-    # 8. Flush
+    # 6. Flush
     # ------------------------------------------------------------------
     try:
         await db.flush()
@@ -157,64 +118,35 @@ async def create_quick_sale(
             await db.rollback()
         except Exception:
             logger.exception(
-                "Rollback failed after quick sale IntegrityError: "
-                "firm_id=%s", fid,
+                "Rollback failed after balance payment IntegrityError: "
+                "receipt_id=%s", receipt.id,
             )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="The quick sale conflicts with an existing record.",
+            detail="The payment conflicts with an existing record.",
         ) from exc
     except SQLAlchemyError as exc:
         try:
             await db.rollback()
         except Exception:
             logger.exception(
-                "Rollback failed after quick sale flush error: firm_id=%s",
-                fid,
+                "Rollback failed after balance payment flush error: "
+                "receipt_id=%s", receipt.id,
             )
         logger.exception(
-            "Database error while flushing quick sale: firm_id=%s", fid,
+            "Database error while flushing balance payment: "
+            "receipt_id=%s", receipt.id,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=(
-                "Failed to record quick sale. "
+                "Failed to record payment. "
                 "Check its state if the database could not be recovered."
             ),
         ) from exc
 
     # ------------------------------------------------------------------
-    # 9. Slug
-    # ------------------------------------------------------------------
-    try:
-        receipt.slug = generate_slug(
-            receipt.receipt_number,
-            receipt.id,  # type: ignore[arg-type]
-        )
-    except Exception:
-        await db.rollback()
-        logger.exception(
-            "Failed to generate slug for quick sale firm_id=%s", fid,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to record quick sale. Please try again.",
-        )
-
-    # ------------------------------------------------------------------
-    # 10. Apply full payment
-    # ------------------------------------------------------------------
-    payment = _apply_payment(
-        receipt=receipt,
-        amount_base=base_total,
-        payment_currency=payment_currency,
-        exchange_rate=payment_rate,
-        payment_method=payment_method,
-    )
-    db.add(payment)
-
-    # ------------------------------------------------------------------
-    # 11. Commit
+    # 7. Commit
     # ------------------------------------------------------------------
     try:
         await db.commit()
@@ -223,56 +155,41 @@ async def create_quick_sale(
             await db.rollback()
         except Exception:
             logger.exception(
-                "Rollback attempt failed after quick sale commit "
-                "error: firm_id=%s", fid,
+                "Rollback attempt failed after commit error: "
+                "receipt_id=%s", receipt.id,
             )
         logger.exception(
-            "Quick sale commit failed or has an uncertain outcome: "
-            "firm_id=%s", fid,
+            "Balance payment commit failed or has an uncertain "
+            "outcome: receipt_id=%s", receipt.id,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=(
-                "The quick sale could not be confirmed. "
-                "Check its current state before retrying."
+                "The payment could not be confirmed. "
+                "Check the receipt's current state before retrying."
             ),
         ) from exc
 
     # ------------------------------------------------------------------
-    # 12. Refresh
+    # 8. Refresh
     # ------------------------------------------------------------------
     try:
         await db.refresh(receipt)
         await db.refresh(payment)
-        await db.refresh(receipt, ["payments", "items"])
+        await db.refresh(receipt, ["items", "payments"])
     except Exception:
         logger.exception(
-            "Failed to refresh quick sale after create: firm_id=%s", fid,
+            "Failed to refresh receipt after balance payment: "
+            "receipt_id=%s", receipt.id,
         )
 
-    logger.info(
-        "Quick sale %s recorded: firm_id=%s branch_id=%s "
-        "items=%s base_total=%s %s subscription=%s user_id=%s",
-        receipt.receipt_number, fid, bid, len(item_rows),
-        base_total, firm.base_currency.value,
-        "trial" if subscription.is_on_trial else "paid",
-        current_user.id,
-    )
-
     # ------------------------------------------------------------------
-    # 13. Return
+    # 9. Resolve branch for the response builder
     # ------------------------------------------------------------------
-    methods_by_id = await _load_all_payment_methods_for_receipt(
-        receipt, db,
-    )
+    branch = await db.get(Branch, receipt.branch_id)
+    assert branch is not None
 
-    return {
-        "message": "Quick sale recorded successfully.",
-        "receipt": to_receipt_read(
-            receipt,
-            firm=firm,
-            branch=branch,
-            payment_method=payment_method,
-            payment_methods_by_id=methods_by_id,
-        ),
-    }
+    return receipt, firm, branch, payment_method
+
+
+
