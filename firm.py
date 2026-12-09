@@ -1,3 +1,190 @@
+"""Firm subscription access guards."""
+
+import logging
+from datetime import datetime
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col
+
+from api.models.subscription import (
+    Subscription,
+    SubscriptionService,
+)
+from api.subscriptions.logics.subscription import as_utc, utc_now
+
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# ACCESS GUARD — service entitlement
+# =============================================================================
+
+async def assert_firm_has_active_service(
+    db: AsyncSession,
+    firm_id: int,
+    service_code: str,
+    *,
+    now: datetime | None = None,
+) -> Subscription:
+    """
+    Assert that a firm has active or trial access to a service.
+
+    Resolution:
+        - The service is identified by its **stable `code`** column,
+          not its slug or name. Renaming the display name or URL slug
+          has zero impact on this function.
+        - `code` is immutable after creation, enforced by the
+          `SubscriptionService.code` UNIQUE column and by excluding
+          it from `ServiceUpdate`.
+
+    "Active" means one of:
+        - Trial in progress:  `is_on_trial=True`
+                              AND `trial_ends_at > now`
+                              AND `is_active=True`.
+        - Paid subscription:  `is_on_trial=False`
+                              AND `subscription_ends_at > now`
+                              AND `is_active=True`.
+
+    Failure modes (all 403, all carry `X-Error-Code`):
+        - `subscription_required` — firm has no subscription for
+          this service, or the service isn't seeded in the DB.
+        - `subscription_expired`  — subscription exists but is past
+          its trial end or paid end date, or was deactivated.
+
+    Returns the Subscription row so callers can log or inspect
+    trial-vs-paid status.
+    """
+    if now is None:
+        now = utc_now()
+
+    normalized_code = service_code.strip().lower()
+
+    # ------------------------------------------------------------------
+    # 1. Resolve the service by stable `code`
+    # ------------------------------------------------------------------
+    try:
+        service = (
+            await db.execute(
+                select(SubscriptionService).where(
+                    col(SubscriptionService.code) == normalized_code,
+                )
+            )
+        ).scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to resolve service code=%s", normalized_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to verify subscription. Please try again.",
+        ) from exc
+
+    # Service not seeded → the caller can't use the feature.
+    # This is a 403 (not a 500) because the firm genuinely has no
+    # subscription for something that doesn't exist. The admin needs
+    # to seed the service before any firm can use it.
+    if service is None or service.id is None:
+        logger.warning(
+            "Access check for unseeded service code=%s firm_id=%s",
+            normalized_code, firm_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"This firm does not have access to '{service_code}'. "
+                f"Subscribe to continue."
+            ),
+            headers={"X-Error-Code": "subscription_required"},
+        )
+
+    # ------------------------------------------------------------------
+    # 2. Load the firm's subscription for that service
+    # ------------------------------------------------------------------
+    try:
+        sub = (
+            await db.execute(
+                select(Subscription).where(
+                    col(Subscription.firm_id) == firm_id,
+                    col(Subscription.service_id) == service.id,
+                )
+            )
+        ).scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load subscription firm_id=%s service_id=%s",
+            firm_id, service.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to verify subscription. Please try again.",
+        ) from exc
+
+    if sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"This firm does not have access to '{service.name}'. "
+                f"Subscribe to continue."
+            ),
+            headers={"X-Error-Code": "subscription_required"},
+        )
+
+    # ------------------------------------------------------------------
+    # 3. Not globally active → deactivated by admin or expired trial
+    # ------------------------------------------------------------------
+    if not sub.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"The firm's subscription to '{service.name}' is "
+                f"inactive. Reactivate to continue."
+            ),
+            headers={"X-Error-Code": "subscription_expired"},
+        )
+
+    # ------------------------------------------------------------------
+    # 4. Trial vs paid access window
+    # ------------------------------------------------------------------
+    if sub.is_on_trial:
+        if (
+            sub.trial_ends_at is None
+            or as_utc(sub.trial_ends_at) <= now
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"The free trial for '{service.name}' has ended. "
+                    f"Subscribe to continue."
+                ),
+                headers={"X-Error-Code": "subscription_expired"},
+            )
+        return sub
+
+    # Paid subscription
+    if (
+        sub.subscription_ends_at is None
+        or as_utc(sub.subscription_ends_at) <= now
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"The subscription to '{service.name}' has expired. "
+                f"Renew to continue."
+            ),
+            headers={"X-Error-Code": "subscription_expired"},
+        )
+
+    return sub
+
+
+
+
+
+
 """Receivables / debtors schemas."""
 
 from datetime import date, datetime
