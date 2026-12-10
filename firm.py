@@ -1,73 +1,42 @@
-ef validate_local_phone(value: str) -> str:
-    """
-    Validate and normalize a required local phone number.
 
-    Rules:
-        - Required: None and blank values are invalid.
-        - Allows spaces, hyphens, parentheses, and periods
-          as separators.
-        - Must start with '0'.
-        - Must contain 10 or 11 digits after normalization.
-        - Rejects international phone number format.
 
-    Returns:
-        str: Normalized local phone number.
+def validate_international_phone(value: str | None) -> str | None:
+   
+    if value is None:
+        return None
 
-    Raises:
-        ValueError: If the phone number is invalid.
-    """
-    if not value or not value.strip():
-        raise ValueError("Phone number cannot be empty.")
+    cleaned = value.strip()
 
-    value = value.strip()
+    if not cleaned:
+        return None
 
-    if value.startswith("+"):
+    # Must start with + for international format
+    if not cleaned.startswith("+"):
         raise ValueError(
-            "This field accepts local format only. "
-            "Use the international phone validator for "
-            "numbers such as '+2347031246117'."
+            "Phone number must be in international format starting with '+'. "
+            "Example: '+2348071234567'"
         )
 
-    # Remove permitted separators.
-    cleaned = re.sub(r"[\s().-]", "", value)
+    try:
+        parsed = phonenumbers.parse(cleaned, None)
 
-    if not cleaned.isdigit():
-        raise ValueError(
-            "Phone number must contain digits only, "
-            "apart from spaces, hyphens, parentheses, "
-            "or periods used as separators."
+        if not phonenumbers.is_valid_number(parsed):
+            raise ValueError(
+                f"'{cleaned}' is not a valid phone number. "
+                f"Please check the country code and number."
+            )
+
+        # Format to E.164
+        return phonenumbers.format_number(
+            parsed,
+            phonenumbers.PhoneNumberFormat.E164
         )
 
-    if not cleaned.startswith("0"):
+    except phonenumbers.NumberParseException:
         raise ValueError(
-            "Local phone number must start with '0'."
+            "Invalid phone number format. "
+            "Must be in international format e.g. '+2348071234567'"
         )
-
-    if len(cleaned) not in (10, 11):
-        raise ValueError(
-            "Local phone number must contain "
-            "10 or 11 digits."
-        )
-
-    return cleaned
-
-def normalize_user_message(value: str, field_name: str = "Message") -> str:
-    """
-    Normalize text blocks (messages, details, deals) by collapsing multiple spaces,
-    trimming padding, and ensuring dynamic error reporting for empty fields.
-    Keeps original letter casing.
-    """
-    if not value or not value.strip():
-        raise ValueError(f"{field_name} cannot be empty")
-        
-    # Collapse multiple consecutive spaces/tabs, but preserve newlines
-    cleaned = re.sub(r"[ \t]+", " ", value.strip())
-    
-    return cleaned
-
-
-
-
 
 
 
