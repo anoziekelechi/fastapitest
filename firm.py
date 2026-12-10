@@ -1,24 +1,60 @@
+# api/core/phone.py
+
+"""
+Phone number utilities.
+
+Storage convention: `Receipt.customer_phone`, `Firm.customer_phone`,
+etc. are stored in **E.164** (`+232771234567`, with `+`).
+
+Lookup inputs may be local (`0771234567`) or international
+(`+232771234567`). This module normalizes both to the storage form.
+
+Delivery outputs (WhatsApp, SMS) use `to_delivery_format` — E.164
+without the `+`.
+"""
+
+import logging
+
+import phonenumbers
+
+from api.core.country import Country
 
 
-def validate_international_phone(value: str | None) -> str | None:
-   
-    if value is None:
-        return None
+logger = logging.getLogger(__name__)
+
+
+# Maps our Country enum → ISO 3166-1 alpha-2 region code.
+# `phonenumbers` uses ISO region codes to interpret local input.
+COUNTRY_TO_REGION: dict[Country, str] = {
+    Country.LIBERIA: "LR",
+    Country.GHANA: "GH",
+    Country.NIGERIA: "NG",
+}
+
+
+def normalize_to_e164(
+    value: str,
+    *,
+    default_region: str | None = None,
+) -> str:
+    """
+    Normalize a phone number to E.164 (with `+`).
+
+    Accepts:
+        - International input with `+`: `+232771234567`
+        - Local input without `+`: `0771234567` — requires
+          `default_region` (e.g. `"LR"` for Liberia)
+
+    Raises:
+        ValueError if the number can't be parsed or isn't valid.
+    """
+    if not value or not value.strip():
+        raise ValueError("Phone number cannot be empty.")
 
     cleaned = value.strip()
 
-    if not cleaned:
-        return None
-
-    # Must start with + for international format
-    if not cleaned.startswith("+"):
-        raise ValueError(
-            "Phone number must be in international format starting with '+'. "
-            "Example: '+2348071234567'"
-        )
-
     try:
-        parsed = phonenumbers.parse(cleaned, None)
+        parsed = phonenumbers.parse(cleaned, default_region)
 
         if not phonenumbers.is_valid_number(parsed):
             raise ValueError(
@@ -26,159 +62,109 @@ def validate_international_phone(value: str | None) -> str | None:
                 f"Please check the country code and number."
             )
 
-        # Format to E.164
         return phonenumbers.format_number(
-            parsed,
-            phonenumbers.PhoneNumberFormat.E164
+            parsed, phonenumbers.PhoneNumberFormat.E164,
         )
 
     except phonenumbers.NumberParseException:
         raise ValueError(
             "Invalid phone number format. "
-            "Must be in international format e.g. '+2348071234567'"
+            "Provide either a local number (e.g. '0771234567') "
+            "or an international one (e.g. '+2348071234567')."
         )
 
 
-
-
-
-
-"""Receivables / debtors schemas."""
-
-from datetime import date, datetime
-from decimal import Decimal
-
-
-
-
-
-
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    field_serializer,
-)
-
-from api.core.country import Currency, PaymentStatus
-from api.receipts.schemas import (
-    ReceiptItemRead,
-    ReceiptPaymentRead,
-    ReceiptRead,
-)
-
-
-# =============================================================================
-# READ — DEBTOR SUMMARY (list row)
-# =============================================================================
-
-class DebtorSummaryRead(BaseModel):
+def to_delivery_format(e164_phone: str) -> str:
     """
-    One row in the "who owes me money?" list.
+    Convert E.164 (`+232771234567`) to the format WhatsApp / SMS
+    gateways expect (`232771234567`, no `+`).
 
-    Grouped by `customer_phone` — a phone is the debtor's identity
-    when the customer has no formal account. A customer who bought
-    on credit three times shows as one row with `open_receipts_count=3`.
+    Raises ValueError if the input isn't E.164.
     """
-    full_name: str
-    phone: str
-    email: str | None = None
-    address: str | None = None
-
-    base_currency: Currency
-
-    total_credit_purchases: Decimal
-    total_paid: Decimal
-    total_balance_due: Decimal
-
-    open_receipts_count: int
-    next_due_date: date | None = None
-    is_overdue: bool
-    days_overdue: int
-
-    @field_serializer(
-        "total_credit_purchases", "total_paid", "total_balance_due",
-    )
-    def serialize_money(self, v: Decimal) -> str:
-        return f"{v:.4f}"
+    if not e164_phone or not e164_phone.startswith("+"):
+        raise ValueError(
+            f"Expected E.164 with '+' prefix, got: {e164_phone!r}"
+        )
+    return e164_phone[1:]
 
 
-class DebtorListRead(BaseModel):
-    firm_id: int
-    firm_name: str
-    firm_slug: str | None = None
-    base_currency: Currency
-    total: int
-    overdue_count: int
-    debtors: list[DebtorSummaryRead]
 
 
-# =============================================================================
-# READ — DEBTOR STATEMENT (single debtor)
-# =============================================================================
 
-class DebtorReceiptDetailRead(BaseModel):
+# api/receipts/schemas.py
+
+class ReceiptCreate(BaseModel):
+    ...
+    customer_phone: str
+    ...
+
+import re
+
+
+@field_validator("customer_phone", mode="before")
+@classmethod
+def validate_phone_shape(cls, v: str) -> str:
     """
-    One credit receipt in a debtor's statement.
+    Lightweight phone-shape check.
 
-    Includes the full item ledger and payment history so the
-    customer can see exactly what they bought and what they've paid.
+    Accepts local (`0775555555`, `0881100666`) or international
+    (`+231775555555`) input. The definitive parse happens in the
+    service layer, where the firm's country is known.
+
+    Rejects empty strings and non-phone characters — anything else
+    is a caller bug worth a 422.
     """
-    receipt_number: str
-    created_at: datetime
-    due_date: date | None = None
-    is_overdue: bool
+    if not v or not v.strip():
+        raise ValueError("Customer phone is required")
 
-    base_total: Decimal
-    amount_paid_base: Decimal
-    balance_due: Decimal
-    status: PaymentStatus
+    cleaned = re.sub(r"[\s().-]", "", v.strip())
 
-    items: list[ReceiptItemRead] = []
-    payments: list[ReceiptPaymentRead] = []
+    # Allow digits, optional leading +
+    if not re.fullmatch(r"\+?\d{7,15}", cleaned):
+        raise ValueError(
+            "Phone number must be digits only (7-15 digits), "
+            "optionally starting with '+'."
+        )
 
-    @field_serializer("base_total", "amount_paid_base", "balance_due")
-    def serialize_money(self, v: Decimal) -> str:
-        return f"{v:.4f}"
+    return cleaned
 
 
-class DebtorStatementRead(BaseModel):
-    """Full statement for one debtor (identified by phone)."""
-    firm_id: int
-    firm_name: str
-    firm_slug: str | None = None
-
-    full_name: str
-    phone: str
-    email: str | None = None
-    address: str | None = None
-
-    base_currency: Currency
-    total_balance_due: Decimal
-    overdue_amount: Decimal
-    credit_receipts_count: int
-
-    credit_receipts: list[DebtorReceiptDetailRead]
-
-    @field_serializer("total_balance_due", "overdue_amount")
-    def serialize_money(self, v: Decimal) -> str:
-        return f"{v:.4f}"
 
 
-# =============================================================================
-# RESPONSE ENVELOPES
-# =============================================================================
 
-class RecordDebtorPaymentResponse(BaseModel):
+
+# api/core/phone.py
+
+def normalize_customer_phone_for_receipt(
+    value: str,
+    *,
+    firm_country: Country,
+) -> str:
     """
-    Response for `record_debtor_payment`.
+    Normalize a customer phone typed by a cashier at receipt creation.
 
-    The request body is `InstallmentCreate` (shared with the
-    installment endpoint — same operation, different context).
+    Accepts:
+        - Local format: `0775555555`, `0881100666` (most common —
+          cashiers type what the customer says)
+        - International format: `+231775555555`, `231775555555`
+          (when the customer is from out of country)
+
+    Returns:
+        E.164 with `+` prefix — the canonical storage form.
+
+    The firm's country resolves local input's country code. A
+    Liberian firm turns `0775555555` into `+231775555555`. A
+    Nigerian firm turns `08031234567` into `+2348031234567`.
+
+    Raises ValueError on unparseable input.
     """
-    message: str
-    receipt: ReceiptRead
-    payment: ReceiptPaymentRead
+    region = COUNTRY_TO_REGION[firm_country]
+    return normalize_to_e164(value, default_region=region)
+
+
+
+
+
 
 
 
@@ -310,311 +296,9 @@ def to_debtor_receipt_detail_read(
 
 
 
-"""Receivables / debtors business logic."""
 
-import logging
-from datetime import date
-from decimal import Decimal
-
-from fastapi import HTTPException, status
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col
-
-from api.core.country import PaymentStatus, SaleType
-from api.core.guards import guard_user_state
-from api.core.services import DEBTORS_SERVICE_CODE, RECEIPT_SERVICE_CODE
-from api.firms.logics import (
-    firm_id_of,
-    get_firm_by_slug,
-    require_firm_access,
-)
-from api.models.firm_payment_method import FirmPaymentMethod
-from api.models.receipts import Receipt
-from api.receipts.builders import (
-    to_receipt_payment_read,
-    to_receipt_read,
-)
-from api.receipts.helpers import money, resolve_currency_and_rate
-from api.receipts.logics import (
-    _apply_payment,
-    get_firm_payment_method_by_id,
-    get_receipt_by_number,
-)
-from api.receipts.schemas import InstallmentCreate
-from api.receivables.builders import (
-    to_debtor_receipt_detail_read,
-    to_debtor_summary_read,
-)
-from api.receivables.helpers import is_overdue
-from api.receivables.schemas import (
-    DebtorListRead,
-    DebtorStatementRead,
-)
-from api.subscriptions.logics.access import (
-    assert_firm_has_active_service,
-)
-from api.users.schemas import ReadUser
-
-
-logger = logging.getLogger(__name__)
-
-
-# =============================================================================
-# HELPERS
-# =============================================================================
-
-async def _load_debtor_scope(
-    *,
-    firm_slug: str,
-    db: AsyncSession,
-    current_user: ReadUser,
-):
-    """
-    Resolve the firm, enforce owner/admin access, and verify the
-    firm has an active Debtors subscription.
-
-    Used by the two read endpoints (list + statement). Write
-    endpoints (`record_debtor_payment`) require the Receipt service
-    instead — that's a product-fulfillment concern, not the
-    debtors-tracking feature.
-
-    Returns (firm, firm_id).
-    """
-    guard_user_state(current_user)
-
-    firm = await get_firm_by_slug(db, firm_slug)
-    if firm is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Firm '{firm_slug}' not found",
-        )
-
-    fid = firm_id_of(firm)
-    firm = await require_firm_access(
-        db, firm_id=fid, current_user=current_user,
-    )
-
-    # Debtors tracking requires the paid/trial Debtors subscription.
-    await assert_firm_has_active_service(
-        db, firm_id=fid, service_code=DEBTORS_SERVICE_CODE,
-    )
-
-    return firm, fid
-
-
-# =============================================================================
-# LIST — active debtors grouped by phone
-# =============================================================================
-
-async def list_active_debtors(
-    firm_slug: str,
-    db: AsyncSession,
-    current_user: ReadUser,
-    *,
-    overdue_only: bool = False,
-) -> DebtorListRead:
-    """
-    List debtors who still owe money on credit sales.
-
-    Grouping rule: one row per `customer_phone`. A customer who
-    bought on credit 3 times appears once, with `open_receipts_count=3`
-    and the sum of all their balances.
-
-    Notes:
-        - Only `sale_type == CREDIT_SALE` receipts with
-          `balance_due > 0` count.
-        - Walk-in quick sales (is_bulk_daily_sale=True) are never
-          credit sales — excluded by the sale_type filter.
-        - Rows with no phone number are excluded (can't identify
-          the debtor without one).
-    """
-    firm, fid = await _load_debtor_scope(
-        firm_slug=firm_slug, db=db, current_user=current_user,
-    )
-
-    today = date.today()
-
-    # ------------------------------------------------------------------
-    # 1. Aggregate: one row per customer_phone
-    # ------------------------------------------------------------------
-    try:
-        result = await db.execute(
-            select(
-                col(Receipt.customer_phone).label("phone"),
-                func.max(col(Receipt.customer_fullname)).label("full_name"),
-                func.max(col(Receipt.customer_email)).label("email"),
-                func.max(col(Receipt.customer_address)).label("address"),
-                func.sum(col(Receipt.base_total)).label("total_credit"),
-                func.sum(col(Receipt.amount_paid_base)).label("total_paid"),
-                func.sum(col(Receipt.balance_due)).label("total_due"),
-                func.count(col(Receipt.id)).label("open_count"),
-                func.min(col(Receipt.due_date)).label("earliest_due_date"),
-            )
-            .where(
-                col(Receipt.firm_id) == fid,
-                col(Receipt.sale_type) == SaleType.CREDIT_SALE,
-                col(Receipt.balance_due) > 0,
-                col(Receipt.customer_phone).isnot(None),
-                col(Receipt.customer_phone) != "",
-            )
-            .group_by(col(Receipt.customer_phone))
-            .order_by(func.min(col(Receipt.due_date)).asc())
-        )
-        rows = list(result.all())
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Failed to load debtor summary for firm_id=%s", fid,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load debtors. Please try again.",
-        ) from exc
-
-    # ------------------------------------------------------------------
-    # 2. Build the summary rows
-    # ------------------------------------------------------------------
-    debtors = []
-    overdue_count = 0
-
-    for r in rows:
-        summary = to_debtor_summary_read(
-            full_name=r.full_name,
-            phone=r.phone,
-            email=r.email,
-            address=r.address,
-            base_currency=firm.base_currency,
-            total_credit=r.total_credit,
-            total_paid=r.total_paid,
-            total_due=r.total_due,
-            open_count=r.open_count,
-            earliest_due_date=r.earliest_due_date,
-            today=today,
-        )
-
-        if summary.is_overdue:
-            overdue_count += 1
-
-        if overdue_only and not summary.is_overdue:
-            continue
-
-        debtors.append(summary)
-
-    return DebtorListRead(
-        firm_id=fid,
-        firm_name=firm.name,
-        firm_slug=firm.slug,
-        base_currency=firm.base_currency,
-        total=len(debtors),
-        overdue_count=overdue_count,
-        debtors=debtors,
-    )
-
-
-# =============================================================================
-# READ — single debtor statement
-# =============================================================================
-
-async def get_debtor_statement(
-    firm_slug: str,
-    customer_phone: str,
-    db: AsyncSession,
-    current_user: ReadUser,
-) -> DebtorStatementRead:
-    """
-    Full statement for one debtor identified by their phone.
-
-    Includes every credit receipt, every item on each receipt,
-    and every payment recorded against each receipt.
-    """
-    firm, fid = await _load_debtor_scope(
-        firm_slug=firm_slug, db=db, current_user=current_user,
-    )
-
-    normalized_phone = customer_phone.strip()
-
-    # ------------------------------------------------------------------
-    # 1. Load all credit receipts for this phone
-    # ------------------------------------------------------------------
-    try:
-        result = await db.execute(
-            select(Receipt)
-            .where(
-                col(Receipt.firm_id) == fid,
-                col(Receipt.customer_phone) == normalized_phone,
-                col(Receipt.sale_type) == SaleType.CREDIT_SALE,
-            )
-            .order_by(col(Receipt.created_at).desc())
-        )
-        receipts = list(result.scalars().all())
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Failed to load debtor statement firm_id=%s phone=%s",
-            fid, normalized_phone,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load debtor statement. Please try again.",
-        ) from exc
-
-    if not receipts:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No credit records found for this phone number.",
-        )
-
-    # ------------------------------------------------------------------
-    # 2. Eager-load items and payments per receipt
-    #
-    # Per-receipt refresh is bounded by "how many credit sales has
-    # one customer made" — usually < 50. For a debtor with hundreds
-    # of receipts, this becomes 2N queries; the fix is a single
-    # `selectinload(Receipt.items)` + `selectinload(Receipt.payments)`
-    # batch query. Left as-is until it actually matters.
-    # ------------------------------------------------------------------
-    for r in receipts:
-        try:
-            await db.refresh(r, ["items", "payments"])
-        except Exception:
-            logger.exception(
-                "Failed to load relations for receipt=%s",
-                r.receipt_number,
-            )
-
-    # ------------------------------------------------------------------
-    # 3. Batch-load payment method names (one query)
-    # ------------------------------------------------------------------
-    method_ids = set()
-    for r in receipts:
-        method_ids.add(r.payment_method_id)
-        for p in (r.payments or []):
-            method_ids.add(p.payment_method_id)
-
-    methods_by_id: dict[int, str] = {}
-    if method_ids:
-        try:
-            rows = await db.execute(
-                select(FirmPaymentMethod)
-                .where(col(FirmPaymentMethod.id).in_(method_ids))
-            )
-            methods_by_id = {
-                m.id: m.name
-                for m in rows.scalars().all()
-                if m.id is not None
-            }
-        except Exception:
-            logger.exception(
-                "Failed to load payment methods for firm_id=%s", fid,
-            )
-
-    # ------------------------------------------------------------------
-    # 4. Aggregate + build
-    # ------------------------------------------------------------------
-    today = date.today()
-    total_balance_due = Decimal("0.00")
-    overdue_amount = Decimal("0.00")
-
+    
+   #########
     receipt_details = []
     for r in receipts:
         total_balance_due += r.balance_due
@@ -727,41 +411,7 @@ async def record_debtor_payment(
     # ------------------------------------------------------------------
     amount_base = money(data.amount_base)
     payment = _apply_payment(
-        receipt=receipt,
-        amount_base=amount_base,
-        payment_currency=payment_currency,
-        exchange_rate=payment_rate,
-        payment_method=payment_method,
-    )
-    db.add(payment)
 
-    try:
-        await db.flush()
-    except IntegrityError as exc:
-        try:
-            await db.rollback()
-        except Exception:
-            logger.exception(
-                "Rollback failed after debtor payment IntegrityError: "
-                "receipt_id=%s", receipt.id,
-            )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="The payment conflicts with an existing record.",
-        ) from exc
-    except SQLAlchemyError as exc:
-        try:
-            await db.rollback()
-        except Exception:
-            logger.exception(
-                "Rollback failed after debtor payment flush error: "
-                "receipt_id=%s", receipt.id,
-            )
-        logger.exception(
-            "Database error while flushing debtor payment: receipt_id=%s",
-            receipt.id,
-        )
-        raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=(
                 "Failed to record payment. "
@@ -918,6 +568,507 @@ async def pay_debt(
         current_user=current_user,
     )
 
+# schemas for listing all debtors and 2 more logics
+class DebtorStatementReceiptRow(BaseModel):
+    """One receipt row in a debtor's statement — flat shape."""
+    created_at: datetime
+    receipt_no: str
+    branch_no: str | None = None
+
+    phone_number: str
+    customer_name: str
+
+    base_total: Decimal
+    amount_paid: Decimal
+    balance_due: Decimal
+
+    due_date: date | None = None
+    is_overdue: bool
+    days_overdue: int
+    days_overdue_hint: str | None = None   # "6 days ago" or None
+
+    items: list[ReceiptItemRead] = []
+    payment_dates: PaymentDatesRead
+
+    @field_serializer("base_total", "amount_paid", "balance_due")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class DebtorStatementRead(BaseModel):
+    """Full statement for one debtor (identified by phone)."""
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+    base_currency: Currency
+
+    phone_number: str
+    customer_name: str                 # from the latest receipt
+    email: str | None = None
+    address: str | None = None
+
+    total_balance_due: Decimal
+    overdue_amount: Decimal
+    credit_receipts_count: int
+
+    receipts: list[DebtorStatementReceiptRow]
+
+    @field_serializer("total_balance_due", "overdue_amount")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+
+class AmountReceivedRead(BaseModel):
+    """Slim confirmation for a recorded debtor payment."""
+    receipt_no: str
+    branch_no: str | None = None
+    customer_name: str
+    amount_received: Decimal
+    created_at: datetime
+
+    @field_serializer("amount_received")
+    def serialize_amount(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class RecordAmountReceivedResponse(BaseModel):
+    message: str
+    amount_received: AmountReceivedRead
+
+
+
+
+# api/receipts/builders.py
+
+def to_payment_dates_read(
+    receipt: Receipt,
+    *,
+    payment_methods_by_id: dict[int, str] | None = None,
+) -> PaymentDatesRead:
+    """
+    Build the `payment_dates` block for a receipt.
+
+    `payment_methods_by_id` is optional. When supplied, each payment
+    date row includes the method name (used by the debtor statement).
+    """
+    dates = []
+    for p in (receipt.payments or []):
+        row = PaymentDateRead.model_validate(p)
+        if payment_methods_by_id is not None:
+            row.payment_method_name = payment_methods_by_id.get(
+                p.payment_method_id,
+            )
+        dates.append(row)
+    dates.sort(key=lambda d: d.created_at)
+    return PaymentDatesRead(
+        receipt_number=receipt.receipt_number,
+        total_payments=len(dates),
+        dates=dates,
+    )
+
+
+
+
+from api.core.validators import validate_local_phone
+
+
+def _normalize_phone_for_lookup(phone: str) -> str:
+    """Normalize a phone for lookup; raise 400 if malformed."""
+    try:
+        return validate_local_phone(phone)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid phone number: {exc}",
+        ) from exc
+
+
+def _days_overdue_hint(days: int) -> str | None:
+    """Return '6 days ago' style hint, or None when not overdue."""
+    if days <= 0:
+        return None
+    if days == 1:
+        return "1 day ago"
+    return f"{days} days ago"
+
+
+async def get_debtor_statement(
+    firm_slug: str,
+    customer_phone: str,
+    db: AsyncSession,
+    current_user: ReadUser,
+) -> DebtorStatementRead:
+    """
+    Full statement for one debtor identified by phone.
+
+    Returns one row per credit receipt, with items, payment dates,
+    and overdue hints inline. The phone is normalized for lookup
+    via `validate_local_phone`.
+    """
+    firm, fid = await _load_debtor_scope(
+        firm_slug=firm_slug, db=db, current_user=current_user,
+    )
+
+    normalized_phone = _normalize_phone_for_lookup(customer_phone)
+
+    # 1. Load all credit receipts for this phone
+    try:
+        result = await db.execute(
+            select(Receipt)
+            .where(
+                col(Receipt.firm_id) == fid,
+                col(Receipt.customer_phone) == normalized_phone,
+                col(Receipt.sale_type) == SaleType.CREDIT_SALE,
+            )
+            .order_by(col(Receipt.created_at).desc())
+        )
+        receipts = list(result.scalars().all())
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load debtor statement firm_id=%s phone=%s",
+            fid, normalized_phone,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load debtor statement. Please try again.",
+        ) from exc
+
+    if not receipts:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No credit records found for this phone number.",
+        )
+
+    # 2. Eager-load items and payments
+    for r in receipts:
+        try:
+            await db.refresh(r, ["items", "payments"])
+        except Exception:
+            logger.exception(
+                "Failed to load relations for receipt=%s",
+                r.receipt_number,
+            )
+
+    # 3. Batch-load payment method names
+    method_ids = set()
+    for r in receipts:
+        method_ids.add(r.payment_method_id)
+        for p in (r.payments or []):
+            method_ids.add(p.payment_method_id)
+
+    methods_by_id: dict[int, str] = {}
+    if method_ids:
+        try:
+            rows = await db.execute(
+                select(FirmPaymentMethod)
+                .where(col(FirmPaymentMethod.id).in_(method_ids))
+            )
+            methods_by_id = {
+                m.id: m.name
+                for m in rows.scalars().all()
+                if m.id is not None
+            }
+        except Exception:
+            logger.exception(
+                "Failed to load payment methods for firm_id=%s", fid,
+            )
+
+    # 4. Batch-load branches for branch_no
+    branch_ids = {r.branch_id for r in receipts}
+    branches_by_id: dict[int, Branch] = {}
+    if branch_ids:
+        try:
+            rows = await db.execute(
+                select(Branch).where(col(Branch.id).in_(branch_ids))
+            )
+            branches_by_id = {
+                b.id: b for b in rows.scalars().all() if b.id is not None
+            }
+        except Exception:
+            logger.exception(
+                "Failed to load branches for firm_id=%s", fid,
+            )
+
+    # 5. Aggregate + build flat rows
+    today = date.today()
+    total_balance_due = Decimal("0.00")
+    overdue_amount = Decimal("0.00")
+
+    receipt_rows: list[DebtorStatementReceiptRow] = []
+
+    for r in receipts:
+        total_balance_due += r.balance_due
+        od = is_overdue(r.due_date, r.balance_due, today)
+        days = days_overdue(r.due_date, today) if od else 0
+        if od:
+            overdue_amount += r.balance_due
+
+        branch = branches_by_id.get(r.branch_id)
+
+        payment_dates = to_payment_dates_read(
+            receipt=r,
+            payment_methods_by_id=methods_by_id,
+        )
+
+        receipt_rows.append(
+            DebtorStatementReceiptRow(
+                created_at=r.created_at,
+                receipt_no=r.receipt_number,
+                branch_no=branch.branch_no if branch else None,
+                phone_number=r.customer_phone,
+                customer_name=r.customer_fullname,
+                base_total=r.base_total,
+                amount_paid=r.amount_paid_base,
+                balance_due=r.balance_due,
+                due_date=r.due_date,
+                is_overdue=od,
+                days_overdue=days,
+                days_overdue_hint=_days_overdue_hint(days),
+                items=[
+                    to_receipt_item_read(i) for i in (r.items or [])
+                ],
+                payment_dates=payment_dates,
+            )
+        )
+
+    latest = receipts[0]
+
+    return DebtorStatementRead(
+        firm_id=fid,
+        firm_name=firm.name,
+        firm_slug=firm.slug,
+        base_currency=firm.base_currency,
+        phone_number=normalized_phone,
+        customer_name=latest.customer_fullname or "Unknown Customer",
+        email=latest.customer_email,
+        address=latest.customer_address,
+        total_balance_due=money(total_balance_due),
+        overdue_amount=money(overdue_amount),
+        credit_receipts_count=len(receipts),
+        receipts=receipt_rows,
+   )
+
+
+
+
+
+#active Debtors
+
+class DebtorRowRead(BaseModel):
+    """One credit receipt — flat row."""
+    created_at: datetime
+    branch_no: str | None = None
+    customer_name: str
+    base_total: Decimal
+    amount_paid: Decimal
+    balance_due: Decimal
+    receipt_no: str
+    is_overdue: bool
+
+    @field_serializer("base_total", "amount_paid", "balance_due")
+    def serialize_money(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class DebtorListRead(BaseModel):
+    """Firm-wide list of open credit receipts."""
+    firm_id: int
+    firm_name: str
+    firm_slug: str | None = None
+    base_currency: Currency
+    total: int
+    overdue_count: int
+    debtors: list[DebtorRowRead]
+
+
+
+async def list_active_debtors(
+    firm_slug: str,
+    db: AsyncSession,
+    current_user: ReadUser,
+    *,
+    overdue_only: bool = False,
+) -> DebtorListRead:
+    """
+    List open credit receipts (balance_due > 0), one row per receipt.
+
+    Flat ledger view — each row is a receipt, not an aggregated
+    customer. The frontend can group by phone or customer name if
+    it wants, but the raw data is one receipt per row.
+    """
+    firm, fid = await _load_debtor_scope(
+        firm_slug=firm_slug, db=db, current_user=current_user,
+    )
+
+    today = date.today()
+
+    # 1. Load open credit receipts
+    try:
+        result = await db.execute(
+            select(Receipt)
+            .where(
+                col(Receipt.firm_id) == fid,
+                col(Receipt.sale_type) == SaleType.CREDIT_SALE,
+                col(Receipt.balance_due) > 0,
+            )
+            .order_by(col(Receipt.created_at).desc())
+        )
+        receipts = list(result.scalars().all())
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load debtors for firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load debtors. Please try again.",
+        ) from exc
+
+    # 2. Batch-load branches
+    branch_ids = {r.branch_id for r in receipts}
+    branches_by_id: dict[int, Branch] = {}
+    if branch_ids:
+        try:
+            rows = await db.execute(
+                select(Branch).where(col(Branch.id).in_(branch_ids))
+            )
+            branches_by_id = {
+                b.id: b for b in rows.scalars().all() if b.id is not None
+            }
+        except Exception:
+            logger.exception(
+                "Failed to load branches for firm_id=%s", fid,
+            )
+
+    # 3. Build flat rows
+    debtor_rows: list[DebtorRowRead] = []
+    overdue_count = 0
+
+    for r in receipts:
+        od = is_overdue(r.due_date, r.balance_due, today)
+        if od:
+            overdue_count += 1
+
+        if overdue_only and not od:
+            continue
+
+        branch = branches_by_id.get(r.branch_id)
+
+        debtor_rows.append(
+            DebtorRowRead(
+                created_at=r.created_at,
+                branch_no=branch.branch_no if branch else None,
+                customer_name=r.customer_fullname or "Unknown Customer",
+                base_total=r.base_total,
+                amount_paid=r.amount_paid_base,
+                balance_due=r.balance_due,
+                receipt_no=r.receipt_number,
+                is_overdue=od,
+            )
+        )
+
+    return DebtorListRead(
+        firm_id=fid,
+        firm_name=firm.name,
+        firm_slug=firm.slug,
+        base_currency=firm.base_currency,
+        total=len(debtor_rows),
+        overdue_count=overdue_count,
+        debtors=debtor_rows,
+       )
+
+
+
+
+
+class AmountReceivedRead(BaseModel):
+    """Slim confirmation for a recorded debtor payment."""
+    receipt_no: str
+    branch_no: str | None = None
+    customer_name: str
+    amount_received: Decimal
+    created_at: datetime
+
+    @field_serializer("amount_received")
+    def serialize_amount(self, v: Decimal) -> str:
+        return f"{v:.4f}"
+
+
+class RecordAmountReceivedResponse(BaseModel):
+    message: str
+    amount_received: AmountReceivedRead
+
+
+
+
+
+# api/receivables/logics.py
+
+from api.receipts.logics import record_installment_payment
+
+
+async def record_amount_received_from_debtors(
+    firm_slug: str,
+    receipt_no: str,
+    data: InstallmentCreate,
+    db: AsyncSession,
+    current_user: ReadUser,
+) -> dict:
+    """
+    Record a debtor payment. Thin wrapper around
+    `record_installment_payment` — same body, same core logic,
+    slimmer response tailored to the receivables page.
+
+    Returns only what the receivables UI needs to update its row:
+    the receipt number, branch, customer name, amount received,
+    and when it was recorded.
+    """
+    # Delegate the write + gates + commit to the canonical logic
+    result = await record_installment_payment(
+        firm_slug=firm_slug,
+        receipt_no=receipt_no,
+        data=data,
+        db=db,
+        current_user=current_user,
+    )
+
+    # The canonical logic returns { message, installment } where
+    # `installment` is an InstallmentRead. Extract the slim shape.
+    installment = result["installment"]
+
+    return {
+        "message": "Payment recorded successfully.",
+        "amount_received": AmountReceivedRead(
+            receipt_no=installment.receipt_no,
+            branch_no=installment.branch_no,
+            customer_name=installment.customer_fullname,
+            amount_received=data.amount_base,
+            created_at=utc_now(),
+        ),
+    }
+
+
+
+@router.post(
+    "/firms/{firm_slug}/receivables/debtors/{receipt_no}/record-payment",
+    response_model=RecordAmountReceivedResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Record a payment from a debtor against a credit receipt",
+)
+async def record_amount_received(
+    firm_slug: str,
+    receipt_no: str,
+    data: InstallmentCreate,
+    db: DBDep,
+    current_user: CurrentUser,
+):
+    return await record_amount_received_from_debtors(
+        firm_slug=firm_slug,
+        receipt_no=receipt_no,
+        data=data,
+        db=db,
+        current_user=current_user,
+    )
 
 
 
