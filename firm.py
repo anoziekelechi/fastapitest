@@ -29,6 +29,7 @@ def normalize_customer_phone_for_receipt(
 since this code turn  Liberian firm turns `0775555555` into `+231775555555`. A
     Nigerian firm turns `08031234567` into `+2348031234567 why not use it in _normalize_phone_for_lookup or can you explain 
 different betwen the two function
+also firm owners allowed one person to have multiple creditts under one phone number so am going back to our first design pattern
 
 # api/receivables/logics.py
 
