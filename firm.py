@@ -1,3 +1,25 @@
+@router.post(
+    "/firms/{firm_slug}/installments/pay",
+    response_model=RecordInstallmentPaymentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Record an installment payment against a receipt",
+)
+async def pay_installment(
+    firm_slug: str,
+    data: InstallmentCreate,
+    db: DBDep,
+    current_user: CurrentUser,
+):
+    return await record_installment_payment(
+        firm_slug=firm_slug,
+        receipt_no=data.receipt_number,     # from body
+        data=data,
+        db=db,
+        current_user=current_user,
+    )
+
+
+
 """Receipt business logic."""
 
 import csv
