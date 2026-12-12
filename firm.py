@@ -1,6 +1,39 @@
 from api.core.phone import normalize_phone_for_firm
 
 
+async def get_debtor_statement(
+    firm_slug: str,
+    customer_phone: str,
+    db: AsyncSession,
+    current_user: ReadUser,
+) -> DebtorStatementRead:
+    """..."""
+    firm, fid = await _load_debtor_scope(
+        firm_slug=firm_slug, db=db, current_user=current_user,
+    )
+
+    # ------------------------------------------------------------------
+    # Normalize input using the firm's country as regional context
+    # ------------------------------------------------------------------
+    try:
+        normalized_phone = normalize_phone_for_firm(
+            customer_phone, firm_country=firm.country,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid phone number: {exc}",
+        ) from exc
+
+    # ... existing query + build (unchanged) ...
+
+
+
+
+
+from api.core.phone import normalize_phone_for_firm
+
+
 async def create_receipt(
     firm_slug: str,
     branch_slug: str,
