@@ -1,3 +1,165 @@
+async def create_quick_sale(
+    firm_slug: str,
+    branch_slug: str,
+    data: QuickSaleCreate,
+    db: AsyncSession,
+    current_user: ReadUser,
+) -> dict:
+    """..."""
+    guard_user_state(current_user)
+
+    # ------------------------------------------------------------------
+    # 1. Firm + access + state
+    # ------------------------------------------------------------------
+    firm = await get_firm_by_slug(db, firm_slug)
+    if firm is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Firm '{firm_slug}' not found",
+        )
+    fid = firm_id_of(firm)
+    firm = await require_firm_access(
+        db, firm_id=fid, current_user=current_user,
+    )
+    guard_firm_state(firm)
+
+    # ------------------------------------------------------------------
+    # 2. Subscription gate
+    # ------------------------------------------------------------------
+    subscription = await assert_firm_has_active_service(
+        db, firm_id=fid, service_code=RECEIPT_SERVICE_CODE,
+    )
+
+    # ------------------------------------------------------------------
+    # 3. Branch
+    # ------------------------------------------------------------------
+    branch = await get_branch_by_firm_and_slug(
+        db, firm_id=fid, branch_slug=branch_slug,
+    )
+    assert branch is not None
+    bid = branch_id_of(branch)
+
+    # ------------------------------------------------------------------
+    # 4. Normalize customer phone (if provided)
+    #
+    # Walk-ins may not give a phone. If they do, normalize it.
+    # ------------------------------------------------------------------
+    normalized_phone: str | None = None
+    if data.customer_phone:
+        try:
+            normalized_phone = normalize_phone_for_firm(
+                data.customer_phone, firm_country=firm.country,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid customer phone: {exc}",
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # 5. Payment method
+    # ------------------------------------------------------------------
+    payment_method = await get_firm_payment_method_by_id(
+        db,
+        data.payment_method_id,
+        firm_country=firm.country,
+    )
+
+    # ------------------------------------------------------------------
+    # 6. Build item rows
+    # ------------------------------------------------------------------
+    item_rows, base_total, display_currency, receipt_rate = (
+        _build_item_rows(
+            raw_items=data.items,
+            firm=firm,
+            daily_exchange_rate=data.daily_exchange_rate,
+        )
+    )
+
+    if base_total <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quick sale total must be greater than 0.",
+        )
+
+    # ------------------------------------------------------------------
+    # 7. Resolve payment currency + rate
+    # ------------------------------------------------------------------
+    payment_currency, payment_rate = resolve_currency_and_rate(
+        firm_country=firm.country,
+        base_currency=firm.base_currency,
+        chosen_currency=data.payment_currency,
+        provided_rate=data.daily_exchange_rate,
+        context_label="payment",
+    )
+
+    # ------------------------------------------------------------------
+    # 8. Prepare the parent receipt
+    # ------------------------------------------------------------------
+    product_name, total_qty, unit_price_placeholder = (
+        _summarize_items_for_parent(item_rows)
+    )
+
+    sale_total_display = (
+        base_total
+        if display_currency == firm.base_currency
+        else money(
+            sum(
+                (
+                    i.line_total_foreign
+                    for i in item_rows
+                    if i.item_currency == display_currency
+                ),
+                start=Decimal("0.00"),
+            )
+        )
+    )
+
+    receipt = Receipt(
+        firm_id=fid,
+        branch_id=bid,
+        payment_method_id=data.payment_method_id,
+        is_bulk_daily_sale=True,
+        customer_fullname=data.customer_fullname or "Walk-in customer",
+        customer_email=data.customer_email,
+        customer_address=data.customer_address or "In-store",
+        customer_phone=normalized_phone or "N/A",    # <-- normalized
+        product_name=product_name,
+        serial_number="N/A",
+        quantity=total_qty,
+        unit_price=unit_price_placeholder,
+        discount=Decimal("0.00"),
+        tax=Decimal("0.00"),
+        shipping=Decimal("0.00"),
+        subtotal=base_total,
+        net_total=base_total,
+        grand_total=base_total,
+        sale_type=SaleType.IMMEDIATE,
+        goods_delivered=True,
+        status=PaymentStatus.PAID,
+        due_date=None,
+        sale_currency=display_currency,
+        sale_total=sale_total_display,
+        sale_exchange_rate=receipt_rate,
+        base_currency=firm.base_currency,
+        base_total=base_total,
+        amount_paid_base=Decimal("0.00"),
+        balance_due=base_total,
+        prepared_by=current_user.email,
+    )
+
+    receipt.items = item_rows
+    db.add(receipt)
+
+    # ... flush, slug, apply payment, commit, refresh (unchanged) ...
+
+
+
+
+
+
+
+
 @router.post(
     "/firms/{firm_slug}/installments/pay",
     response_model=RecordInstallmentPaymentResponse,
