@@ -1,4 +1,248 @@
+from api.core.phone import normalize_phone_for_firm
 
+
+async def create_receipt(
+    firm_slug: str,
+    branch_slug: str,
+    data: ReceiptCreate,
+    db: AsyncSession,
+    current_user: ReadUser,
+    mailer: FastMail,
+    background_tasks: BackgroundTasks,
+) -> dict:
+    """..."""
+    guard_user_state(current_user)
+
+    # ------------------------------------------------------------------
+    # 1. Firm + access + state
+    # ------------------------------------------------------------------
+    firm = await get_firm_by_slug(db, firm_slug)
+    if firm is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Firm '{firm_slug}' not found",
+        )
+    fid = firm_id_of(firm)
+    firm = await require_firm_access(
+        db, firm_id=fid, current_user=current_user,
+    )
+    guard_firm_state(firm)
+
+    # ------------------------------------------------------------------
+    # 2. Subscription gate
+    # ------------------------------------------------------------------
+    subscription = await assert_firm_has_active_service(
+        db, firm_id=fid, service_code=RECEIPT_SERVICE_CODE,
+    )
+
+    # ------------------------------------------------------------------
+    # 3. Branch
+    # ------------------------------------------------------------------
+    branch = await get_branch_by_firm_and_slug(
+        db, firm_id=fid, branch_slug=branch_slug,
+    )
+    assert branch is not None
+    bid = branch_id_of(branch)
+
+    # ------------------------------------------------------------------
+    # 4. Normalize customer phone — cashier may have typed local or
+    #    international format. Both resolve to E.164.
+    # ------------------------------------------------------------------
+    try:
+        normalized_phone = normalize_phone_for_firm(
+            data.customer_phone, firm_country=firm.country,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid customer phone: {exc}",
+        ) from exc
+
+    # ------------------------------------------------------------------
+    # 5. Block new credit sale if the customer already owes
+    # ------------------------------------------------------------------
+    if data.sale_type == SaleType.CREDIT_SALE:
+        await _assert_no_outstanding_credit(
+            db, firm_id=fid, normalized_phone=normalized_phone,
+        )
+
+    # ------------------------------------------------------------------
+    # 6. Reject stray daily_exchange_rate when nothing needs it
+    # ------------------------------------------------------------------
+    all_currencies: set[Currency] = set()
+    for item in data.items:
+        all_currencies.add(item.item_currency or firm.base_currency)
+    if data.initial_payment.payment_currency is not None:
+        all_currencies.add(data.initial_payment.payment_currency)
+
+    needs_rate = any(c != firm.base_currency for c in all_currencies)
+
+    if data.daily_exchange_rate is not None and not needs_rate:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"daily_exchange_rate must not be provided: every "
+                f"item and payment is in {firm.base_currency.value}, "
+                f"the firm's base currency. No conversion is needed."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 7. Build item rows
+    # ------------------------------------------------------------------
+    item_rows, item_total_base, display_currency, receipt_rate = (
+        _build_item_rows(
+            raw_items=data.items,
+            firm=firm,
+            daily_exchange_rate=data.daily_exchange_rate,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 8. Receipt-level adjustments
+    # ------------------------------------------------------------------
+    base_total = money(
+        item_total_base - data.discount + data.tax + data.shipping
+    )
+
+    if base_total <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Receipt total must be greater than 0.",
+        )
+
+    # ------------------------------------------------------------------
+    # 9. Resolve initial payment currency + rate
+    # ------------------------------------------------------------------
+    effective_payment_rate = (
+        data.initial_payment.daily_exchange_rate
+        or data.daily_exchange_rate
+    )
+
+    payment_currency, payment_rate = resolve_currency_and_rate(
+        firm_country=firm.country,
+        base_currency=firm.base_currency,
+        chosen_currency=data.initial_payment.payment_currency,
+        provided_rate=effective_payment_rate,
+        context_label="initial payment",
+    )
+
+    # ------------------------------------------------------------------
+    # 10. Validate deposit against sale_type
+    # ------------------------------------------------------------------
+    deposit = money(data.initial_payment.amount_base)
+
+    if data.sale_type == SaleType.IMMEDIATE:
+        if deposit != base_total:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Immediate sales must be paid in full "
+                    f"({base_total} {firm.base_currency.value})."
+                ),
+            )
+        initial_status = PaymentStatus.PAID
+        goods_delivered = True
+
+    elif data.sale_type == SaleType.CREDIT_SALE:
+        if deposit <= 0 or deposit >= base_total:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{data.sale_type.value} requires a partial "
+                    f"deposit between 0 and {base_total} "
+                    f"{firm.base_currency.value}."
+                ),
+            )
+        initial_status = PaymentStatus.PARTIAL
+        goods_delivered = True
+
+    elif data.sale_type == SaleType.LAYAWAY:
+        if deposit <= 0 or deposit >= base_total:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{data.sale_type.value} requires a partial "
+                    f"deposit between 0 and {base_total} "
+                    f"{firm.base_currency.value}."
+                ),
+            )
+        initial_status = PaymentStatus.PARTIAL
+        goods_delivered = False
+
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported sale type: {data.sale_type}.",
+        )
+
+    # ------------------------------------------------------------------
+    # 11. Payment method
+    # ------------------------------------------------------------------
+    payment_method = await get_firm_payment_method_by_id(
+        db,
+        data.initial_payment.payment_method_id,
+        firm_country=firm.country,
+    )
+
+    # ------------------------------------------------------------------
+    # 12. Prepare the parent receipt
+    # ------------------------------------------------------------------
+    product_name, total_qty, unit_price_placeholder = (
+        _summarize_items_for_parent(item_rows)
+    )
+
+    sale_total_display = (
+        base_total
+        if display_currency == firm.base_currency
+        else money(
+            sum(
+                (
+                    i.line_total_foreign
+                    for i in item_rows
+                    if i.item_currency == display_currency
+                ),
+                start=Decimal("0.00"),
+            )
+        )
+    )
+
+    receipt = Receipt(
+        firm_id=fid,
+        branch_id=bid,
+        payment_method_id=data.initial_payment.payment_method_id,
+        customer_fullname=data.customer_fullname,
+        customer_email=data.customer_email,
+        customer_address=data.customer_address,
+        customer_phone=normalized_phone,          # <-- normalized
+        product_name=product_name,
+        serial_number="N/A",
+        quantity=total_qty,
+        unit_price=unit_price_placeholder,
+        discount=data.discount,
+        tax=data.tax,
+        shipping=data.shipping,
+        subtotal=item_total_base,
+        net_total=money(item_total_base - data.discount),
+        grand_total=base_total,
+        sale_type=data.sale_type,
+        goods_delivered=goods_delivered,
+        status=initial_status,
+        due_date=data.due_date,
+        sale_currency=display_currency,
+        sale_total=sale_total_display,
+        sale_exchange_rate=receipt_rate,
+        base_currency=firm.base_currency,
+        base_total=base_total,
+        amount_paid_base=Decimal("0.00"),
+        balance_due=base_total,
+        prepared_by=current_user.email,
+    )
+
+    receipt.items = item_rows
+    db.add(receipt)
+
+    # ... flush, slug, apply initial payment, commit, refresh (unchanged) ...
 
 
 """Receipt business logic."""
