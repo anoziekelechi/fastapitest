@@ -1,76 +1,972 @@
+"""Receipt business logic."""
+
+import csv
+import io
+import logging
+from decimal import Decimal
+
+from fastapi import BackgroundTasks, HTTPException, status
+from fastapi_mail import FastMail
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from api.core.country import Currency, PaymentStatus, SaleType
+from api.core.guards import guard_firm_state, guard_user_state
+from api.core.services import RECEIPT_SERVICE_CODE
+from api.core.slug import generate_slug
+from api.firms.logics import (
+    firm_id_of,
+    get_firm_by_slug,
+    require_firm_access,
+)
+from api.models.firm import Branch, Firm
+from api.models.firm_payment_method import FirmPaymentMethod
+from api.models.receipts import Receipt, ReceiptItem, ReceiptPayment
+from api.receipts.builders import (
+    to_cash_receipt_read,
+    to_firm_layaway_list_item,
+    to_firm_receipt_list,
+    to_installment_read,
+    to_layaway_list,
+    to_layaway_read,
+    to_receipt_list,
+    to_receipt_payment_read,
+    to_receipt_read,
+)
+from api.receipts.helpers import (
+    convert_to_base,
+    convert_to_foreign,
+    money,
+    rates_match,
+    resolve_currency_and_rate,
+)
+from api.receipts.schemas import (
+    BranchReceiptListRead,
+    CashReceiptRead,
+    FirmReceiptListRead,
+    InstallmentCreate,
+    InstallmentRead,
+    LayawayRead,
+    QuickSaleCreate,
+    ReceiptCreate,
+    ReceiptRead,
+)
+from api.subscriptions.logics.access import (
+    assert_firm_has_active_service,
+)
+from api.users.schemas import ReadUser
+
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# ID NARROWING
+# =============================================================================
+
+def receipt_id_of(receipt: Receipt) -> int:
+    if receipt.id is None:
+        logger.error("Receipt row has no id — data integrity issue")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load receipt. Please try again.",
+        )
+    return receipt.id
+
+
+def branch_id_of(branch: Branch) -> int:
+    if branch.id is None:
+        logger.error("Branch row has no id — data integrity issue")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load branch. Please try again.",
+        )
+    return branch.id
+
+
+def firm_payment_method_id_of(method: FirmPaymentMethod) -> int:
+    if method.id is None:
+        logger.error(
+            "FirmPaymentMethod row has no id — data integrity issue",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load payment method. Please try again.",
+        )
+    return method.id
+
+
+# =============================================================================
+# LOADERS
+# =============================================================================
+
+async def get_branch_by_firm_and_slug(
+    db: AsyncSession,
+    firm_id: int,
+    branch_slug: str,
+    *,
+    must_exist: bool = True,
+) -> Branch | None:
+    normalized_slug = branch_slug.strip().lower()
+    try:
+        result = await db.execute(
+            select(Branch).where(
+                col(Branch.firm_id) == firm_id,
+                col(Branch.slug) == normalized_slug,
+            )
+        )
+        branch = result.scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to fetch branch firm_id=%s slug=%s",
+            firm_id, normalized_slug,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load branch. Please try again.",
+        ) from exc
+
+    if branch is None and must_exist:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Branch '{branch_slug}' not found for this firm.",
+        )
+    return branch
+
+
+async def get_firm_payment_method_by_id(
+    db: AsyncSession,
+    method_id: int,
+    *,
+    firm_country,
+) -> FirmPaymentMethod:
+    try:
+        method = await db.get(FirmPaymentMethod, method_id)
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to fetch firm payment method id=%s", method_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load payment method. Please try again.",
+        ) from exc
+
+    if method is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Payment method id={method_id} not found.",
+        )
+
+    if method.country != firm_country:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Payment method '{method.name}' is not available "
+                f"for firms in {firm_country.value}."
+            ),
+        )
+
+    return method
+
+
+async def get_receipt_by_number(
+    db: AsyncSession,
+    receipt_number: str,
+) -> Receipt | None:
+    normalized = receipt_number.strip().upper()
+    try:
+        result = await db.execute(
+            select(Receipt).where(
+                col(Receipt.receipt_number) == normalized,
+            )
+        )
+        return result.scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to fetch receipt number=%s", normalized,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load receipt. Please try again.",
+        ) from exc
+
+
+async def _load_all_payment_methods_for_receipt(
+    receipt: Receipt,
+    db: AsyncSession,
+) -> dict[int, FirmPaymentMethod]:
+    method_ids = {receipt.payment_method_id}
+    for p in (receipt.payments or []):
+        method_ids.add(p.payment_method_id)
+
+    if not method_ids:
+        return {}
+
+    try:
+        result = await db.execute(
+            select(FirmPaymentMethod).where(
+                col(FirmPaymentMethod.id).in_(method_ids)
+            )
+        )
+        return {
+            m.id: m for m in result.scalars().all() if m.id is not None
+        }
+    except SQLAlchemyError:
+        logger.exception(
+            "Failed to batch-load payment methods for receipt_id=%s",
+            receipt.id,
+        )
+        return {}
+
+
+# =============================================================================
+# PAYMENT APPLICATION — shared write primitive
+# =============================================================================
+
+def _apply_payment(
+    *,
+    receipt: Receipt,
+    amount_base: Decimal,
+    payment_currency: Currency,
+    exchange_rate: Decimal | None,
+    payment_method: FirmPaymentMethod,
+) -> ReceiptPayment:
+    """
+    Build a ReceiptPayment row and update the receipt's running
+    totals in memory. Caller adds the result and commits.
+
+    Invariants:
+        - amount_base > 0
+        - amount_base <= receipt.balance_due
+        - amount_foreign preserves exact sale_total when paying a
+          foreign receipt in the same currency at the same rate
+        - status flips to PAID when balance hits 0
+        - layaway goods are released when balance hits 0
+    """
+    if amount_base <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payment amount must be greater than 0.",
+        )
+    if amount_base > receipt.balance_due:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Payment ({amount_base}) exceeds remaining balance "
+                f"({receipt.balance_due})."
+            ),
+        )
+
+    if (
+        payment_currency == receipt.sale_currency
+        and rates_match(exchange_rate, receipt.sale_exchange_rate)
+        and amount_base == receipt.base_total
+    ):
+        paid_foreign = receipt.sale_total
+    else:
+        paid_foreign = convert_to_foreign(amount_base, exchange_rate)
+
+    payment = ReceiptPayment(
+        receipt_id=receipt_id_of(receipt),
+        payment_method_id=firm_payment_method_id_of(payment_method),
+        amount_base=amount_base,
+        payment_currency=payment_currency,
+        exchange_rate=exchange_rate,
+        amount_foreign=paid_foreign,
+    )
+
+    receipt.amount_paid_base = money(
+        receipt.amount_paid_base + amount_base
+    )
+    receipt.balance_due = money(
+        receipt.base_total - receipt.amount_paid_base
+    )
+    receipt.status = (
+        PaymentStatus.PAID
+        if receipt.balance_due == Decimal("0.00")
+        else PaymentStatus.PARTIAL
+    )
+
+    if (
+        receipt.sale_type == SaleType.LAYAWAY
+        and receipt.balance_due == Decimal("0.00")
+    ):
+        receipt.goods_delivered = True
+
+    return payment
+
+
+# =============================================================================
+# ITEM ACCUMULATION
+# =============================================================================
+
+def _build_item_rows(
+    *,
+    raw_items,
+    firm,
+    daily_exchange_rate: Decimal | None,
+) -> tuple[list[ReceiptItem], Decimal, Currency, Decimal | None]:
+    """
+    Turn the request's item list into ReceiptItem rows.
+
+    ReceiptItems are constructed WITHOUT `receipt_id` — SQLAlchemy
+    populates it on flush via `receipt.items = rows`. The model
+    types `receipt_id: int | None` accordingly.
+
+    Returns:
+        (item_rows, total_base, display_currency, receipt_rate)
+
+    `display_currency` is the currency of the FIRST item. If all
+    items share the same currency (the common case), the receipt's
+    `sale_currency` reflects that single currency.
+    """
+    display_currency = raw_items[0].item_currency or firm.base_currency
+    total_base = Decimal("0.00")
+    receipt_rate: Decimal | None = None
+    rows: list[ReceiptItem] = []
+
+    for idx, item in enumerate(raw_items):
+        item_currency, item_rate = resolve_currency_and_rate(
+            firm_country=firm.country,
+            base_currency=firm.base_currency,
+            chosen_currency=item.item_currency,
+            provided_rate=daily_exchange_rate,
+            context_label="item pricing",
+        )
+
+        line_foreign = money(item.unit_price * item.quantity)
+        line_base = convert_to_base(line_foreign, item_rate)
+
+        total_base += line_base
+
+        if idx == 0:
+            receipt_rate = item_rate
+
+        rows.append(
+            ReceiptItem(
+                item_name=item.item_name,
+                quantity=item.quantity,
+                unit_price=item.unit_price,
+                item_currency=item_currency,
+                exchange_rate=item_rate,
+                line_total_foreign=line_foreign,
+                line_total_base=line_base,
+            )
+        )
+
+    return rows, money(total_base), display_currency, receipt_rate
+
+
+def _summarize_items_for_parent(
+    item_rows: list[ReceiptItem],
+) -> tuple[str, int, Decimal]:
+    """
+    Summarize item list for the parent receipt's legacy single-product
+    fields. Keeps old PDF templates rendering.
+    """
+    count = len(item_rows)
+    qty = sum(i.quantity for i in item_rows)
+    product_name = (
+        f"Multi-item sale ({count} "
+        f"{'item' if count == 1 else 'items'})"
+        if count > 1
+        else item_rows[0].item_name
+    )
+    return product_name, qty, Decimal("0.00")
+
+
+
+
+
+async def create_receipt(
+    firm_slug: str,
+    branch_slug: str,
+    data: ReceiptCreate,
+    db: AsyncSession,
+    current_user: ReadUser,
+    mailer: FastMail,
+    background_tasks: BackgroundTasks,
+) -> dict:
+    """
+    Create a receipt (multi-item) and record the initial payment.
+
+    Gates:
+        - User state (account active)
+        - Firm ownership/admin
+        - Firm state (not disabled)
+        - Firm has active Receipt subscription (paid or trial)
+
+    Sale-type rules:
+        - IMMEDIATE   : deposit == base_total, goods delivered, PAID
+        - CREDIT_SALE : 0 < deposit < base_total, goods delivered, PARTIAL
+        - LAYAWAY     : 0 < deposit < base_total, goods held, PARTIAL
+
+    Exchange-rate rules:
+        - `daily_exchange_rate` is rejected when no component needs
+          conversion (Ghana/Nigeria always; Liberia when everything
+          is in USD).
+        - `resolve_currency_and_rate` rejects a rate passed for a
+          component that's already in the base currency.
+    """
+    guard_user_state(current_user)
+
+    # ------------------------------------------------------------------
+    # 1. Firm + access + state
+    # ------------------------------------------------------------------
+    firm = await get_firm_by_slug(db, firm_slug)
+    if firm is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Firm '{firm_slug}' not found",
+        )
+    fid = firm_id_of(firm)
+    firm = await require_firm_access(
+        db, firm_id=fid, current_user=current_user,
+    )
+    guard_firm_state(firm)
+
+    # ------------------------------------------------------------------
+    # 2. Subscription gate — firm must have active Receipt service
+    # ------------------------------------------------------------------
+    subscription = await assert_firm_has_active_service(
+        db, firm_id=fid, service_code=RECEIPT_SERVICE_CODE,
+    )
+
+    # ------------------------------------------------------------------
+    # 3. Branch
+    # ------------------------------------------------------------------
+    branch = await get_branch_by_firm_and_slug(
+        db, firm_id=fid, branch_slug=branch_slug,
+    )
+    assert branch is not None
+    bid = branch_id_of(branch)
+
+    # ------------------------------------------------------------------
+    # 4. Reject daily_exchange_rate when nothing needs it
+    #
+    # This catches:
+    #   - Ghana/Nigeria firm sending a rate they don't need
+    #   - Liberia firm paying in USD and sending an LRD rate
+    # ------------------------------------------------------------------
+    all_currencies: set[Currency] = set()
+    for item in data.items:
+        all_currencies.add(item.item_currency or firm.base_currency)
+    if data.initial_payment.payment_currency is not None:
+        all_currencies.add(data.initial_payment.payment_currency)
+
+    needs_rate = any(c != firm.base_currency for c in all_currencies)
+
+    if data.daily_exchange_rate is not None and not needs_rate:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"daily_exchange_rate must not be provided: every "
+                f"item and payment is in {firm.base_currency.value}, "
+                f"the firm's base currency. No conversion is needed."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 5. Build item rows
+    # ------------------------------------------------------------------
+    item_rows, item_total_base, display_currency, receipt_rate = (
+        _build_item_rows(
+            raw_items=data.items,
+            firm=firm,
+            daily_exchange_rate=data.daily_exchange_rate,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6. Receipt-level adjustments → final base_total
+    # ------------------------------------------------------------------
+    base_total = money(
+        item_total_base
+        - data.discount
+        + data.tax
+        + data.shipping
+    )
+
+    if base_total <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Receipt total must be greater than 0.",
+        )
+
+    # ------------------------------------------------------------------
+    # 7. Resolve initial payment currency + rate
+    #
+    # The payment can override the top-level rate.
+    # ------------------------------------------------------------------
+    effective_payment_rate = (
+        data.initial_payment.daily_exchange_rate
+        or data.daily_exchange_rate
+    )
+
+    payment_currency, payment_rate = resolve_currency_and_rate(
+        firm_country=firm.country,
+        base_currency=firm.base_currency,
+        chosen_currency=data.initial_payment.payment_currency,
+        provided_rate=effective_payment_rate,
+        context_label="initial payment",
+    )
+
+    # ------------------------------------------------------------------
+    # 8. Validate deposit against sale_type
+    # ------------------------------------------------------------------
+    deposit = money(data.initial_payment.amount_base)
+
+    if data.sale_type == SaleType.IMMEDIATE:
+        if deposit != base_total:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Immediate sales must be paid in full "
+                    f"({base_total} {firm.base_currency.value})."
+                ),
+            )
+        initial_status = PaymentStatus.PAID
+        goods_delivered = True
+
+    elif data.sale_type == SaleType.CREDIT_SALE:
+        if deposit <= 0 or deposit >= base_total:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{data.sale_type.value} requires a partial "
+                    f"deposit between 0 and {base_total} "
+                    f"{firm.base_currency.value}."
+                ),
+            )
+        initial_status = PaymentStatus.PARTIAL
+        goods_delivered = True
+
+    elif data.sale_type == SaleType.LAYAWAY:
+        if deposit <= 0 or deposit >= base_total:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{data.sale_type.value} requires a partial "
+                    f"deposit between 0 and {base_total} "
+                    f"{firm.base_currency.value}."
+                ),
+            )
+        initial_status = PaymentStatus.PARTIAL
+        goods_delivered = False
+
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported sale type: {data.sale_type}.",
+        )
+
+    # ------------------------------------------------------------------
+    # 9. Payment method — must belong to firm's country
+    # ------------------------------------------------------------------
+    payment_method = await get_firm_payment_method_by_id(
+        db,
+        data.initial_payment.payment_method_id,
+        firm_country=firm.country,
+    )
+
+    # ------------------------------------------------------------------
+    # 10. Prepare the parent receipt
+    # ------------------------------------------------------------------
+    product_name, total_qty, unit_price_placeholder = (
+        _summarize_items_for_parent(item_rows)
+    )
+
+    sale_total_display = (
+        base_total
+        if display_currency == firm.base_currency
+        else money(
+            sum(
+                (
+                    i.line_total_foreign
+                    for i in item_rows
+                    if i.item_currency == display_currency
+                ),
+                start=Decimal("0.00"),
+            )
+        )
+    )
+
+    receipt = Receipt(
+        firm_id=fid,
+        branch_id=bid,
+        payment_method_id=data.initial_payment.payment_method_id,
+        customer_fullname=data.customer_fullname,
+        customer_email=data.customer_email,
+        customer_address=data.customer_address,
+        customer_phone=data.customer_phone,
+        product_name=product_name,
+        serial_number="N/A",
+        quantity=total_qty,
+        unit_price=unit_price_placeholder,
+        discount=data.discount,
+        tax=data.tax,
+        shipping=data.shipping,
+        subtotal=item_total_base,
+        net_total=money(item_total_base - data.discount),
+        grand_total=base_total,
+        sale_type=data.sale_type,
+        goods_delivered=goods_delivered,
+        status=initial_status,
+        due_date=data.due_date,
+        sale_currency=display_currency,
+        sale_total=sale_total_display,
+        sale_exchange_rate=receipt_rate,
+        base_currency=firm.base_currency,
+        base_total=base_total,
+        amount_paid_base=Decimal("0.00"),
+        balance_due=base_total,
+        prepared_by=current_user.email,
+    )
+
+    # Attach items before add — cascade fills receipt_id on flush
+    receipt.items = item_rows
+
+    db.add(receipt)
+
+    # ------------------------------------------------------------------
+    # 11. Flush
+    # ------------------------------------------------------------------
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                "Rollback failed after receipt IntegrityError: firm_id=%s",
+                fid,
+            )
+        logger.warning(
+            "Receipt creation violated a database integrity constraint: "
+            "firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The receipt conflicts with an existing record.",
+        ) from exc
+    except SQLAlchemyError as exc:
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                "Rollback failed after receipt flush error: firm_id=%s",
+                fid,
+            )
+        logger.exception(
+            "Database error while flushing receipt: firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                "Failed to create receipt. "
+                "Check its state if the database could not be recovered."
+            ),
+        ) from exc
+
+    # ------------------------------------------------------------------
+    # 12. Slug (depends on id)
+    # ------------------------------------------------------------------
+    try:
+        receipt.slug = generate_slug(
+            receipt.receipt_number,
+            receipt.id,  # type: ignore[arg-type]
+        )
+    except Exception:
+        await db.rollback()
+        logger.exception(
+            "Failed to generate slug for receipt firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create receipt. Please try again.",
+        )
+
+    # ------------------------------------------------------------------
+    # 13. Apply initial payment
+    # ------------------------------------------------------------------
+    payment = _apply_payment(
+        receipt=receipt,
+        amount_base=deposit,
+        payment_currency=payment_currency,
+        exchange_rate=payment_rate,
+        payment_method=payment_method,
+    )
+    db.add(payment)
+
+    # ------------------------------------------------------------------
+    # 14. Commit
+    # ------------------------------------------------------------------
+    try:
+        await db.commit()
+    except Exception as exc:
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                "Rollback attempt failed after commit error: firm_id=%s",
+                fid,
+            )
+        logger.exception(
+            "Receipt commit failed or has an uncertain outcome: "
+            "firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                "The receipt creation could not be confirmed. "
+                "Check its current state before retrying."
+            ),
+        ) from exc
+
+    # ------------------------------------------------------------------
+    # 15. Refresh
+    # ------------------------------------------------------------------
+    try:
+        await db.refresh(receipt)
+        await db.refresh(payment)
+        await db.refresh(receipt, ["payments", "items"])
+    except Exception:
+        logger.exception(
+            "Failed to refresh receipt after create: firm_id=%s", fid,
+        )
+
+    # ------------------------------------------------------------------
+    # 16. Queue email
+    # ------------------------------------------------------------------
+    if data.customer_email:
+        background_tasks.add_task(
+            send_receipt_email,
+            receipt_number=receipt.receipt_number,
+            firm_id=fid,
+            mailer=mailer,
+        )
+
+    logger.info(
+        "Receipt %s created: firm_id=%s branch_id=%s sale_type=%s "
+        "items=%s base_total=%s %s deposit=%s %s "
+        "subscription=%s user_id=%s",
+        receipt.receipt_number, fid, bid, data.sale_type.value,
+        len(item_rows), base_total, firm.base_currency.value,
+        deposit, firm.base_currency.value,
+        "trial" if subscription.is_on_trial else "paid",
+        current_user.id,
+    )
+
+    # ------------------------------------------------------------------
+    # 17. Return
+    # ------------------------------------------------------------------
+    methods_by_id = await _load_all_payment_methods_for_receipt(
+        receipt, db,
+    )
+
+    return {
+        "message": "Receipt created successfully.",
+        "receipt": to_receipt_read(
+            receipt,
+            firm=firm,
+            branch=branch,
+            payment_method=payment_method,
+            payment_methods_by_id=methods_by_id,
+        ),
+    }
+
+
+
 # api/core/phone.py
 
-def normalize_customer_phone_for_receipt(
+def normalize_phone_for_firm(
     value: str,
     *,
     firm_country: Country,
 ) -> str:
     """
-    Normalize a customer phone typed by a cashier at receipt creation.
+    Normalize a phone number using the firm's country as the
+    regional context.
 
-    Accepts:
-        - Local format: `0775555555`, `0881100666` (most common —
-          cashiers type what the customer says)
-        - International format: `+231775555555`, `231775555555`
-          (when the customer is from out of country)
+    Accepts both local (`0775555555`, `0881100666`) and
+    international (`+231775555555`, `231775555555`) input.
+    Returns E.164 with `+` prefix — the canonical storage and
+    lookup form.
 
-    Returns:
-        E.164 with `+` prefix — the canonical storage form.
+    This is the single normalizer used by:
+        - `create_receipt` / `create_quick_sale` — cashier input
+        - `get_debtor_statement` — shop owner lookup
+        - `list_active_debtors` — debtor list lookups
+        - Any future phone-based entity keyed to a firm
 
-    The firm's country resolves local input's country code. A
-    Liberian firm turns `0775555555` into `+231775555555`. A
-    Nigerian firm turns `08031234567` into `+2348031234567`.
+    The firm's country determines which country a local number
+    (leading `0`) belongs to:
+        - Liberia:   0775555555 → +231775555555
+        - Ghana:     0244123456 → +233244123456
+        - Nigeria:   08031234567 → +2348031234567
 
     Raises ValueError on unparseable input.
     """
     region = COUNTRY_TO_REGION[firm_country]
     return normalize_to_e164(value, default_region=region)
-    
-since this code turn  Liberian firm turns `0775555555` into `+231775555555`. A
-    Nigerian firm turns `08031234567` into `+2348031234567 why not use it in _normalize_phone_for_lookup or can you explain 
-different betwen the two function
-also firm owners allowed one person to have multiple creditts under one phone number so am going back to our first design pattern
 
-# api/receivables/logics.py
+
+
+
+class InstallmentCreate(BaseModel):
+    """
+    Record a payment against a credit-sale or layaway receipt.
+
+    `receipt_number` is the customer's receipt — the cashier reads
+    it off the printed slip or the customer's WhatsApp screenshot
+    and types it. The endpoint may also take the receipt number
+    from the URL; if both are present, they must match (defense
+    against the cashier selecting one receipt from the list and
+    typing a different number into the form).
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    receipt_number: str = Field(..., min_length=3, max_length=20)
+    amount_base: Decimal = Field(..., gt=0)
+    payment_method_id: int = Field(..., gt=0)
+    payment_currency: Currency | None = None
+    daily_exchange_rate: Decimal | None = Field(None, gt=0)
+
+    @field_validator("receipt_number", mode="before")
+    @classmethod
+    def normalize_receipt_number(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Receipt number cannot be empty")
+        return v.strip().upper()
+
+
+
+
+# Before
+normalized_phone = _normalize_phone_for_lookup(
+    customer_phone, firm_country=firm.country,
+)
+
+# After
+try:
+    normalized_phone = normalize_phone_for_firm(
+        customer_phone, firm_country=firm.country,
+    )
+except ValueError as exc:
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"Invalid phone number: {exc}",
+    ) from exc
+
+
+
+
+
+
+async def _record_balance_payment(
+    *,
+    firm_slug: str,
+    receipt_no: str,       # comes from data.receipt_number
+    data: InstallmentCreate,
+    expected_sale_type: SaleType,
+    db: AsyncSession,
+    current_user: ReadUser,
+) -> tuple[Receipt, Firm, Branch, FirmPaymentMethod, ReceiptPayment]:
+    ...
+
+
+
+
+
+
+
+"""Phone number utilities."""
+
+import logging
+
+import phonenumbers
 
 from api.core.country import Country
-from api.core.phone import COUNTRY_TO_REGION, normalize_to_e164
 
 
-def _normalize_phone_for_lookup(
-    customer_phone: str,
+logger = logging.getLogger(__name__)
+
+
+COUNTRY_TO_REGION: dict[Country, str] = {
+    Country.LIBERIA: "LR",
+    Country.GHANA: "GH",
+    Country.NIGERIA: "NG",
+}
+
+
+def normalize_to_e164(
+    value: str,
+    *,
+    default_region: str | None = None,
+) -> str:
+    """Low-level — parse and format to E.164. See `normalize_phone_for_firm`."""
+    if not value or not value.strip():
+        raise ValueError("Phone number cannot be empty.")
+
+    cleaned = value.strip()
+
+    try:
+        parsed = phonenumbers.parse(cleaned, default_region)
+
+        if not phonenumbers.is_valid_number(parsed):
+            raise ValueError(
+                f"'{cleaned}' is not a valid phone number. "
+                f"Please check the country code and number."
+            )
+
+        return phonenumbers.format_number(
+            parsed, phonenumbers.PhoneNumberFormat.E164,
+        )
+
+    except phonenumbers.NumberParseException:
+        raise ValueError(
+            "Invalid phone number format. "
+            "Provide either a local number (e.g. '0771234567') "
+            "or an international one (e.g. '+2348071234567')."
+        )
+
+
+def normalize_phone_for_firm(
+    value: str,
     *,
     firm_country: Country,
 ) -> str:
     """
-    Normalize an incoming phone number to E.164 — the same form
-    `Receipt.customer_phone` is stored in.
+    Normalize a phone number using the firm's country as the
+    regional context. Returns E.164 with `+` prefix.
 
-    Accepts both local (`0771234567`) and international
-    (`+232771234567`) input. The firm's country tells us which
-    country a local number belongs to.
+    Single normalizer used everywhere — receipt creation, debtor
+    lookups, searches. Same input, same output, no drift.
+
+    Examples (Liberian firm):
+        0775555555      → +231775555555
+        +231775555555   → +231775555555
+        231775555555    → +231775555555
+        abc             → ValueError
+
+    Raises ValueError on unparseable input.
     """
-    try:
-        return normalize_to_e164(
-            customer_phone,
-            default_region=COUNTRY_TO_REGION[firm_country],
+    region = COUNTRY_TO_REGION[firm_country]
+    return normalize_to_e164(value, default_region=region)
+
+
+def to_delivery_format(e164_phone: str) -> str:
+    """
+    Strip the `+` prefix for delivery gateways (WhatsApp, SMS).
+    E.164 → `232771234567`.
+    """
+    if not e164_phone or not e164_phone.startswith("+"):
+        raise ValueError(
+            f"Expected E.164 with '+' prefix, got: {e164_phone!r}"
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid phone number: {exc}",
-        ) from exc
-
-
-
-
-
-
-
-
-
-
-
+    return e164_phone[1:]
 
 
 
