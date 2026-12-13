@@ -1,398 +1,266 @@
 
-
-
-"""Receipt business logic."""
-
-import csv
-import io
-import logging
-from decimal import Decimal
-
-from fastapi import BackgroundTasks, HTTPException, status
-from fastapi_mail import FastMail
-from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select
-
-from api.core.country import Currency, PaymentStatus, SaleType
-from api.core.guards import guard_firm_state, guard_user_state
-from api.core.services import RECEIPT_SERVICE_CODE
-from api.core.slug import generate_slug
-from api.firms.logics import (
-    firm_id_of,
-    get_firm_by_slug,
-    require_firm_access,
-)
-from api.models.firm import Branch, Firm
-from api.models.firm_payment_method import FirmPaymentMethod
-from api.models.receipts import Receipt, ReceiptItem, ReceiptPayment
-from api.receipts.builders import (
-    to_cash_receipt_read,
-    to_firm_layaway_list_item,
-    to_firm_receipt_list,
-    to_installment_read,
-    to_layaway_list,
-    to_layaway_read,
-    to_receipt_list,
-    to_receipt_payment_read,
-    to_receipt_read,
-)
-from api.receipts.helpers import (
-    convert_to_base,
-    convert_to_foreign,
-    money,
-    rates_match,
-    resolve_currency_and_rate,
-)
-from api.receipts.schemas import (
-    BranchReceiptListRead,
-    CashReceiptRead,
-    FirmReceiptListRead,
-    InstallmentCreate,
-    InstallmentRead,
-    LayawayRead,
-    QuickSaleCreate,
-    ReceiptCreate,
-    ReceiptRead,
-)
-from api.subscriptions.logics.access import (
-    assert_firm_has_active_service,
-)
-from api.users.schemas import ReadUser
-
-
-logger = logging.getLogger(__name__)
-
-
-# =============================================================================
-# ID NARROWING
-# =============================================================================
-
-def receipt_id_of(receipt: Receipt) -> int:
-    if receipt.id is None:
-        logger.error("Receipt row has no id — data integrity issue")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load receipt. Please try again.",
-        )
-    return receipt.id
-
-
-def branch_id_of(branch: Branch) -> int:
-    if branch.id is None:
-        logger.error("Branch row has no id — data integrity issue")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load branch. Please try again.",
-        )
-    return branch.id
-
-
-def firm_payment_method_id_of(method: FirmPaymentMethod) -> int:
-    if method.id is None:
-        logger.error(
-            "FirmPaymentMethod row has no id — data integrity issue",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load payment method. Please try again.",
-        )
-    return method.id
-
-
-# =============================================================================
-# LOADERS
-# =============================================================================
-
-async def get_branch_by_firm_and_slug(
+#am going by this design its what i want list all active_debtors one row per receipt
+async def list_active_debtors(
+    firm_slug: str,
     db: AsyncSession,
-    firm_id: int,
-    branch_slug: str,
+    current_user: ReadUser,
     *,
-    must_exist: bool = True,
-) -> Branch | None:
-    normalized_slug = branch_slug.strip().lower()
+    overdue_only: bool = False,
+) -> DebtorListRead:
+    """
+    List open credit receipts (balance_due > 0), one row per receipt.
+
+    Flat ledger view — each row is a receipt, not an aggregated
+    customer. The frontend can group by phone or customer name if
+    it wants, but the raw data is one receipt per row.
+    """
+    firm, fid = await load_debtor_scope(
+        firm_slug=firm_slug, db=db, current_user=current_user,
+    )
+
+    today = date.today()
+
+    # 1. Load open credit receipts
     try:
         result = await db.execute(
-            select(Branch).where(
-                col(Branch.firm_id) == firm_id,
-                col(Branch.slug) == normalized_slug,
+            select(Receipt)
+            .where(
+                col(Receipt.firm_id) == fid,
+                col(Receipt.sale_type) == SaleType.CREDIT_SALE,
+                col(Receipt.balance_due) > 0,
+            )
+            .order_by(col(Receipt.created_at).desc())
+        )
+        receipts = list(result.scalars().all())
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to load debtors for firm_id=%s", fid,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load debtors. Please try again.",
+        ) from exc
+
+    # 2. Batch-load branches
+    branch_ids = {r.branch_id for r in receipts}
+    branches_by_id: dict[int, Branch] = {}
+    if branch_ids:
+        try:
+            rows = await db.execute(
+                select(Branch).where(col(Branch.id).in_(branch_ids))
+            )
+            branches_by_id = {
+                b.id: b for b in rows.scalars().all() if b.id is not None
+            }
+        except Exception:
+            logger.exception(
+                "Failed to load branches for firm_id=%s", fid,
+            )
+
+    # 3. Build flat rows
+    debtor_rows: list[DebtorRowRead] = []
+    overdue_count = 0
+
+    for r in receipts:
+        od = is_overdue(r.due_date, r.balance_due, today)
+        if od:
+            overdue_count += 1
+
+        if overdue_only and not od:
+            continue
+
+        branch = branches_by_id.get(r.branch_id)
+
+        debtor_rows.append(
+            DebtorRowRead(
+                created_at=r.created_at,
+                branch_no=branch.branch_no if branch else None,
+                customer_name=r.customer_fullname or "Unknown Customer",
+                base_total=r.base_total,
+                amount_paid=r.amount_paid_base,
+                balance_due=r.balance_due,
+                receipt_no=r.receipt_number,
+                is_overdue=od,
             )
         )
-        branch = result.scalars().first()
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Failed to fetch branch firm_id=%s slug=%s",
-            firm_id, normalized_slug,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load branch. Please try again.",
-        ) from exc
 
-    if branch is None and must_exist:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Branch '{branch_slug}' not found for this firm.",
-        )
-    return branch
+    return DebtorListRead(
+        firm_id=fid,
+        firm_name=firm.name,
+        firm_slug=firm.slug,
+        base_currency=firm.base_currency,
+        total=len(debtor_rows),
+        overdue_count=overdue_count,
+        debtors=debtor_rows,
+       )
 
 
-async def get_firm_payment_method_by_id(
+
+
+in frontend async def list_active_debtors() will list all open receipt as a link so if 
+shop owner click on it it will lead to async def get_debtor_statement() of that receipt_no  
+Full statement for one debtor identified by receipt_no then in viewing the detail of that debtor_statement via frontend
+his phone_number will have a link "view all active debt link to this number" when shop owner click on it it will now
+filter all debt link to that particular number so we need that function plus modification of get_debtor_statement
+just like in days i create blog app one user can have many post frontend will list all post heading and author name if you click detail 
+you see the contents then we have a link to that username to view all post by this author which will then list all post made by the that author
+
+
+
+
+async def list_debtor_payments(
+    firm_slug: str,
     db: AsyncSession,
-    method_id: int,
+    current_user: ReadUser,
     *,
-    firm_country,
-) -> FirmPaymentMethod:
-    try:
-        method = await db.get(FirmPaymentMethod, method_id)
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Failed to fetch firm payment method id=%s", method_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load payment method. Please try again.",
-        ) from exc
+    from_date: date,
+    to_date: date,
+) -> DebtorPaymentLogRead:
+    """
+    List payments received from debtors (credit-sale customers)
+    in a date range.
 
-    if method is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Payment method id={method_id} not found.",
-        )
+    Answers the shop-owner question:
+        "How much did debtors bring me today/this week/this month?"
 
-    if method.country != firm_country:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Payment method '{method.name}' is not available "
-                f"for firms in {firm_country.value}."
-            ),
-        )
+    Returns one row per payment received against a credit-sale
+    receipt. Ordered by payment date descending (latest first).
 
-    return method
+    Data source:
+        ReceiptPayment JOIN Receipt
+        WHERE receipt.sale_type = CREDIT_SALE
+          AND payment.created_at BETWEEN from_date AND to_date
+    """
+    firm, fid = await load_debtor_scope(
+        firm_slug=firm_slug, db=db, current_user=current_user,
+    )
 
+    # Inclusive range: from 00:00 on from_date to 23:59:59 on to_date
+    from_dt = datetime.combine(
+        from_date, datetime.min.time(), tzinfo=timezone.utc,
+    )
+    to_dt = datetime.combine(
+        to_date, datetime.max.time(), tzinfo=timezone.utc,
+    )
 
-async def get_receipt_by_number(
-    db: AsyncSession,
-    receipt_number: str,
-) -> Receipt | None:
-    normalized = receipt_number.strip().upper()
+    # ------------------------------------------------------------------
+    # 1. Query ReceiptPayment JOIN Receipt
+    #
+    # Only payments against CREDIT_SALE receipts count. Layaway
+    # payments are operational — they're not "debt collection,"
+    # they're "goods being released once paid." Excluding them
+    # keeps the report focused.
+    # ------------------------------------------------------------------
     try:
         result = await db.execute(
-            select(Receipt).where(
-                col(Receipt.receipt_number) == normalized,
+            select(
+                col(ReceiptPayment.created_at).label("paid_at"),
+                col(Receipt.receipt_number).label("receipt_no"),
+                col(Receipt.branch_id).label("branch_id"),
+                col(Receipt.customer_fullname).label("customer_name"),
+                col(ReceiptPayment.amount_base).label("amount_received"),
+                # Balance remaining AFTER this payment:
+                # current receipt.balance_due reflects the latest state.
+                # For historical accuracy we'd need a snapshot — but
+                # for the operative question ("how much did I collect
+                # today?"), the running balance is what the owner wants.
+                col(Receipt.balance_due).label("balance_remaining"),
             )
+            .join(
+                Receipt,
+                col(ReceiptPayment.receipt_id) == col(Receipt.id),
+            )
+            .where(
+                col(Receipt.firm_id) == fid,
+                col(Receipt.sale_type) == SaleType.CREDIT_SALE,
+                col(ReceiptPayment.created_at) >= from_dt,
+                col(ReceiptPayment.created_at) <= to_dt,
+            )
+            .order_by(col(ReceiptPayment.created_at).desc())
         )
-        return result.scalars().first()
+        rows = list(result.all())
     except SQLAlchemyError as exc:
         logger.exception(
-            "Failed to fetch receipt number=%s", normalized,
+            "Failed to load debtor payments firm_id=%s range=%s..%s",
+            fid, from_date, to_date,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to load receipt. Please try again.",
+            detail="Failed to load debtor payments. Please try again.",
         ) from exc
 
-
-async def _load_all_payment_methods_for_receipt(
-    receipt: Receipt,
-    db: AsyncSession,
-) -> dict[int, FirmPaymentMethod]:
-    method_ids = {receipt.payment_method_id}
-    for p in (receipt.payments or []):
-        method_ids.add(p.payment_method_id)
-
-    if not method_ids:
-        return {}
-
-    try:
-        result = await db.execute(
-            select(FirmPaymentMethod).where(
-                col(FirmPaymentMethod.id).in_(method_ids)
+    # ------------------------------------------------------------------
+    # 2. Batch-load branches
+    # ------------------------------------------------------------------
+    branch_ids = {row.branch_id for row in rows}
+    branches_by_id: dict[int, Branch] = {}
+    if branch_ids:
+        try:
+            branch_rows = await db.execute(
+                select(Branch).where(col(Branch.id).in_(branch_ids))
             )
-        )
-        return {
-            m.id: m for m in result.scalars().all() if m.id is not None
-        }
-    except SQLAlchemyError:
-        logger.exception(
-            "Failed to batch-load payment methods for receipt_id=%s",
-            receipt.id,
-        )
-        return {}
+            branches_by_id = {
+                b.id: b for b in branch_rows.scalars().all()
+                if b.id is not None
+            }
+        except Exception:
+            logger.exception(
+                "Failed to load branches for firm_id=%s", fid,
+            )
 
+    # ------------------------------------------------------------------
+    # 3. Build rows + aggregate
+    # ------------------------------------------------------------------
+    total_amount = Decimal("0.00")
+    log_rows: list[DebtorPaymentLogRow] = []
 
-# =============================================================================
-# PAYMENT APPLICATION — shared write primitive
-# =============================================================================
+    for r in rows:
+        branch = branches_by_id.get(r.branch_id)
+        total_amount += r.amount_received
 
-def _apply_payment(
-    *,
-    receipt: Receipt,
-    amount_base: Decimal,
-    payment_currency: Currency,
-    exchange_rate: Decimal | None,
-    payment_method: FirmPaymentMethod,
-) -> ReceiptPayment:
-    """
-    Build a ReceiptPayment row and update the receipt's running
-    totals in memory. Caller adds the result and commits.
-
-    Invariants:
-        - amount_base > 0
-        - amount_base <= receipt.balance_due
-        - amount_foreign preserves exact sale_total when paying a
-          foreign receipt in the same currency at the same rate
-        - status flips to PAID when balance hits 0
-        - layaway goods are released when balance hits 0
-    """
-    if amount_base <= 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Payment amount must be greater than 0.",
-        )
-    if amount_base > receipt.balance_due:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Payment ({amount_base}) exceeds remaining balance "
-                f"({receipt.balance_due})."
-            ),
-        )
-
-    if (
-        payment_currency == receipt.sale_currency
-        and rates_match(exchange_rate, receipt.sale_exchange_rate)
-        and amount_base == receipt.base_total
-    ):
-        paid_foreign = receipt.sale_total
-    else:
-        paid_foreign = convert_to_foreign(amount_base, exchange_rate)
-
-    payment = ReceiptPayment(
-        receipt_id=receipt_id_of(receipt),
-        payment_method_id=firm_payment_method_id_of(payment_method),
-        amount_base=amount_base,
-        payment_currency=payment_currency,
-        exchange_rate=exchange_rate,
-        amount_foreign=paid_foreign,
-    )
-
-    receipt.amount_paid_base = money(
-        receipt.amount_paid_base + amount_base
-    )
-    receipt.balance_due = money(
-        receipt.base_total - receipt.amount_paid_base
-    )
-    receipt.status = (
-        PaymentStatus.PAID
-        if receipt.balance_due == Decimal("0.00")
-        else PaymentStatus.PARTIAL
-    )
-
-    if (
-        receipt.sale_type == SaleType.LAYAWAY
-        and receipt.balance_due == Decimal("0.00")
-    ):
-        receipt.goods_delivered = True
-
-    return payment
-
-
-# =============================================================================
-# ITEM ACCUMULATION
-# =============================================================================
-
-def _build_item_rows(
-    *,
-    raw_items,
-    firm,
-    daily_exchange_rate: Decimal | None,
-) -> tuple[list[ReceiptItem], Decimal, Currency, Decimal | None]:
-    """
-    Turn the request's item list into ReceiptItem rows.
-
-    ReceiptItems are constructed WITHOUT `receipt_id` — SQLAlchemy
-    populates it on flush via `receipt.items = rows`. The model
-    types `receipt_id: int | None` accordingly.
-
-    Returns:
-        (item_rows, total_base, display_currency, receipt_rate)
-
-    `display_currency` is the currency of the FIRST item. If all
-    items share the same currency (the common case), the receipt's
-    `sale_currency` reflects that single currency.
-    """
-    display_currency = raw_items[0].item_currency or firm.base_currency
-    total_base = Decimal("0.00")
-    receipt_rate: Decimal | None = None
-    rows: list[ReceiptItem] = []
-
-    for idx, item in enumerate(raw_items):
-        item_currency, item_rate = resolve_currency_and_rate(
-            firm_country=firm.country,
-            base_currency=firm.base_currency,
-            chosen_currency=item.item_currency,
-            provided_rate=daily_exchange_rate,
-            context_label="item pricing",
-        )
-
-        line_foreign = money(item.unit_price * item.quantity)
-        line_base = convert_to_base(line_foreign, item_rate)
-
-        total_base += line_base
-
-        if idx == 0:
-            receipt_rate = item_rate
-
-        rows.append(
-            ReceiptItem(
-                item_name=item.item_name,
-                quantity=item.quantity,
-                unit_price=item.unit_price,
-                item_currency=item_currency,
-                exchange_rate=item_rate,
-                line_total_foreign=line_foreign,
-                line_total_base=line_base,
+        log_rows.append(
+            DebtorPaymentLogRow(
+                created_at=r.paid_at,
+                receipt_no=r.receipt_no,
+                branch_no=branch.branch_no if branch else None,
+                customer_name=r.customer_name or "Unknown Customer",
+                amount_received=r.amount_received,
+                balance_remaining=r.balance_remaining,
             )
         )
 
-    return rows, money(total_base), display_currency, receipt_rate
-
-
-def _summarize_items_for_parent(
-    item_rows: list[ReceiptItem],
-) -> tuple[str, int, Decimal]:
-    """
-    Summarize item list for the parent receipt's legacy single-product
-    fields. Keeps old PDF templates rendering.
-    """
-    count = len(item_rows)
-    qty = sum(i.quantity for i in item_rows)
-    product_name = (
-        f"Multi-item sale ({count} "
-        f"{'item' if count == 1 else 'items'})"
-        if count > 1
-        else item_rows[0].item_name
+    return DebtorPaymentLogRead(
+        firm_id=fid,
+        firm_name=firm.name,
+        firm_slug=firm.slug,
+        base_currency=firm.base_currency,
+        from_date=from_date,
+        to_date=to_date,
+        total_payments=len(log_rows),
+        total_amount_received=money(total_amount),
+        payments=log_rows,
     )
-    return product_name, qty, Decimal("0.00")
 
 
+got this error 
+ select(
+                col(ReceiptPayment.created_at).label("paid_at"),
+                col(Receipt.receipt_number).label("receipt_no"),
+                col(Receipt.branch_id).label("branch_id"),
+                col(Receipt.customer_fullname).label("customer_name"),
+                col(ReceiptPayment.amount_base).label("amount_received"),
+                # Balance remaining AFTER this payment:
+                # current receipt.balance_due reflects the latest state.
+                # For historical accuracy we'd need a snapshot — but
+                # for the operative question ("how much did I collect
+                # today?"), the running balance is what the owner wants.
+                col(Receipt.balance_due).label("balance_remaining"),
+            )
 
 
-
-
-
-
-
-
-
-
-
-
-
+No overloads for "select" match the provided arguments
+  Argument types: (Label[Unknown], Label[Unknown], Label[Unknown], Label[Unknown], Label[Unknown], Label[Unknown])PylancereportCallIssue
+(variable) receipt_number: str
 
 
 
