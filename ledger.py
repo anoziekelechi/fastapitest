@@ -1,3 +1,64 @@
+"""
+  
+4. How Your SaaS Guarantees IFRS & ATSWA Compliance Without Inventory
+
+To make sure a firm without the Inventory module still produces compliant reports, enforce these 4 rules in your Financial Statements service:
+1. Require a Closing Stock Prompt (IAS 2 Compliance):
+	• Under IAS 2 and ATSWA, treating 100% of "Goods Purchase" as Cost of Sales without subtracting unsold stock is only compliant if Closing Inventory is genuinely $0 (e.g., a bakery or restaurant selling everything daily).
+	• When a Tier 1 firm clicks "Generate Financial Statements", show a 1-field prompt: "Enter total value of unsold goods currently in your shop (leave 0 if none)."
+	• If they leave it at 0 without doing a count, print an automatic Basis of Preparation Note at the bottom of the PDF/report:"Note: Prepared under the Periodic Inventory Method (IAS 2). Closing inventory was reported as $0 by management without a physical stock count."
+2. Enforce IFRS 15 Revenue Cut-off on Layaways:
+	• Never count partial Layaway payments as Revenue in your Receipts Service until receipt.status == COMPLETED_PICKUP. Keep uncompleted deposits under Contract Liabilities on the Statement of Financial Position.
+3. Include the IFRS 9 ECL Percentage Setting:
+	• Add a default_ecl_rate field (defaulting to 0.05 / 5%, editable by the firm owner or their accountant) on the Firm settings model so your report automatically calculates Impairment Loss on Trade Receivables whenever Trade Receivables > 0.
+4. Match PaymentMethod to Asset/Liability Accounts:
+	• If a firm records an expense with payment_method == PaymentMethod.CREDIT (meaning they bought "Goods Purchase" on credit from a supplier and haven't paid yet), credit Trade Payables (Current Liability) instead of Cash—keeping the Balance Sheet 100% accrual-compliant under IAS 1.
+
+
+#
+
+2. What Happens to STOCK_PURCHASE When They Upgrade to Inventory?
+
+Here is how your backend handles the exact transition without double-counting expenses or breaking historical reports:
+
+A. Before Upgrade (Option 2: Receipts + Expenses Only)
+
+• User logs $500 under their custom category "Wholesale Goods" (account_type = 'STOCK_PURCHASE').
+• Ledger Posting:
+	• Debit Cost of Sales: $500
+	• Credit Cash / Payment Method: $500
+
+B. At the Moment of Upgrade (Opening Stock Cutover)
+
+• When the user activates the Inventory Service, run a 1-step onboarding wizard: "Count your current items on hand and enter them into Inventory."
+• Suppose they enter 10 LCD screens @ $6 = $60 as their starting stock.
+• Your system records an Opening Inventory Cutover Entry:
+	• Debit Inventory (Asset): $60
+	• Credit Owner's Equity / Opening Balance Adjustment: $60 (so it doesn't distort this month's sales profit).
+
+C. After Upgrade (How STOCK_PURCHASE Behaves Now)
+
+Once the Inventory module is active, you have two clean ways to handle stock purchases in your UI (choose Option 1 for the best user experience):
+1. Auto-Link / Redirect to Inventory Restock (Recommended):
+	• Disable manual entries into STOCK_PURCHASE categories inside the Expenses App with a helpful message: "Stock purchases are now managed in your Inventory module so item quantities stay accurate."
+	• Whenever the user records a Stock Restock in the Inventory module (e.g., 10 LCD screens × $6 = $60), your Inventory service automatically emits an event to create a linked Expenses record (amount = $60, payment_method = Cash) so their Expense App cash outflow stays 100% in sync!
+	• Ledger Posting on Restock:
+		• Debit Inventory (Asset): $60 (Increases stock value on Balance Sheet)
+		• Credit Cash / Accounts Payable: $60 (Records money spent)
+	• Ledger Posting on Sale (Perpetual Method):
+		• Debit Cost of Sales: $42 (7 units × $6)
+		• Credit Inventory (Asset): $42
+2. Keep STOCK_PURCHASE Active as a Clearing Account (Alternative):
+	• If a user still logs a lump-sum $60 in the Expenses App under STOCK_PURCHASE, your ledger posts it to Debit Inventory (Asset) $60 instead of Cost of Sales—and flags it as "Unallocated Stock" until they enter the item quantities into Inventory
+
+
+"""
+
+
+
+
+
+
 import calendar
 from datetime import date, datetime
 from decimal import Decimal
