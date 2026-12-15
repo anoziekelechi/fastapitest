@@ -6,6 +6,17 @@ calculation
 
 
 
+
+Why payment_methods in Your Expenses Model Is a Big Advantage
+
+Notice you already have payment-methods on your Expenses class! Under IFRS / ATSWA, you can map that directly to your asset/liability accounts in the General Ledger:
+• Cash -> Credits Cash on Hand
+• Mobile Money (Lonestar / Orange) -> Credits Mobile Money Wallet (Asset)
+• Bank Transfer -> Credits Bank Account (Asset)
+• On Credit (Unpaid to Supplier) -> Credits Trade Payables / Creditors (Current Liability)
+
+
+
 from decimal import Decimal
 from enum import Enum
 from typing import Optional, List
