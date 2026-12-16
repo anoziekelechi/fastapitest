@@ -1,9 +1,37 @@
+ifrs
+Inventory & Cost of Sales (IAS 2):
+
+Expected Credit Losses (IFRS 9)
+
+To integrate Inventory, Cost of Sales, and Expected Credit Loss (ECL)
+
+we have addedd 
+class ExpenseBucket(str, Enum):
+    COST_OF_SALES = "COST_OF_SALES"           # Buying goods to resell ("Goods Purchase")
+    OPERATING_EXPENSE = "OPERATING_EXPENSE"   # Day-to-day running costs (Rent, Salary, Fuel, etc.)
+
+
+currently we dont have inventory app so we are doing this
+your app does not record Cost of Sales during the month. Instead, 
+all stock purchases go into a temporary Purchases account, and 
+at month-end you physically count your shelves to see how many LCD screens are left.
+	
 study this sample good and comes up with more robust 
 approach or stick to this one 
 this approach is inline with IFRS and ATSWA standard 
 we.dont have Inventory app now but in future we will use Inventory to automatically 
 calculation 
 
+#2 ways to calculate cost of sales under ifrs
+1. Perpetual Method,2 periodic method manually counting ur stock
+
+# since we dont have inventory app we are doing this
+
+Cash-Basis Approximation (For Micro-Shops That Never Count Stock)
+
+Many small shop owners in Liberia and across West Africa do not do monthly physical stock counts. If they leave Opening and Closing Stock blank (or toggle "I don't track stock counts"), your app can default to:
+\(\text{Cost\ of\ Sales}\approx \text{Total\ "Stock\ Purchases"\ recorded\ in\ Expense\ App}\)
+• Important IFRS/ATSWA Note: Add a small footnote on the generated statement: "Prepared using direct purchases proxy; physical inventory count not provided."
 
 
 
