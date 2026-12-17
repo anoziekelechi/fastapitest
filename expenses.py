@@ -56,7 +56,7 @@ class CategoryCreate(BaseModel):
         return normalize_expenses_category(value)
 
 
-do i still needs this
+do i still needs this since i have a function that normalize name
 def infer_recurring(name: str) -> bool:
     """
     True if the category name looks like a known recurring expense.
@@ -69,6 +69,7 @@ def infer_recurring(name: str) -> bool:
     return any(word in lowered for word in RECURRING_KEYWORDS)
 
 
+do i still needs this since i have a function that normalize name
 # __table_args__ = (
     #     Index(
     #         "uq_expense_category_firm_name_lower",
