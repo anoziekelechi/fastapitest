@@ -1,10 +1,12 @@
+
 async def get_branch_by_firm_and_slug(
     db: AsyncSession,
     firm_id: int,
     branch_slug: str,
-    *,
-    must_exist: bool = True,
-) -> Branch | None:
+) -> Branch:
+    """
+    Fetch a branch by (firm_id, slug). Raises 404 if missing.
+    """
     normalized_slug = branch_slug.strip().lower()
     try:
         result = await db.execute(
@@ -24,16 +26,12 @@ async def get_branch_by_firm_and_slug(
             detail="Failed to load branch. Please try again.",
         ) from exc
 
-    if branch is None and must_exist:
+    if branch is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Branch '{branch_slug}' not found for this firm.",
         )
     return branch
-
-
-
-
 import re
 
 
