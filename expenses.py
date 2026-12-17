@@ -1,3 +1,37 @@
+async def get_branch_by_firm_and_slug(
+    db: AsyncSession,
+    firm_id: int,
+    branch_slug: str,
+    *,
+    must_exist: bool = True,
+) -> Branch | None:
+    normalized_slug = branch_slug.strip().lower()
+    try:
+        result = await db.execute(
+            select(Branch).where(
+                col(Branch.firm_id) == firm_id,
+                col(Branch.slug) == normalized_slug,
+            )
+        )
+        branch = result.scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to fetch branch firm_id=%s slug=%s",
+            firm_id, normalized_slug,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load branch. Please try again.",
+        ) from exc
+
+    if branch is None and must_exist:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Branch '{branch_slug}' not found for this firm.",
+        )
+    return branch
+
+
 
 
 import re
