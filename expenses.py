@@ -78,7 +78,7 @@ do i still needs this since i have a function that normalize name
     #         unique=True,
     #     ),
     # )
-why not use uniqueconstraint per firm category name
+
 
 also why using this method here
 async def list_firm_expenses(
@@ -103,3 +103,41 @@ why not use schema as we have been using it in other function
 
 
 
+
+# i already have func that normalize name
+
+
+async def get_category_by_firm_and_name(
+    db: AsyncSession,
+    firm_id: int,
+    name: str,
+    *,
+    exclude_category_id: int | None = None,
+) -> ExpensesCategory | None:
+    """Case-insensitive name lookup within a firm."""
+    try:
+        stmt = select(ExpensesCategory).where(
+            col(ExpensesCategory.firm_id) == firm_id,
+            func.lower(col(ExpensesCategory.name)) == name.lower(),
+        )
+        if exclude_category_id is not None:
+            stmt = stmt.where(
+                col(ExpensesCategory.id) != exclude_category_id,
+            )
+        result = await db.execute(stmt)
+        return result.scalars().first()
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to fetch category firm_id=%s name=%s",
+            firm_id, name,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load category. Please try again.",
+        ) from exc
+
+
+#in create_expense_record
+ bid = branch_id_of(branch)
+    #Argument of type "Branch | None" cannot be assigned to parameter "branch" of 
+    # type "Branch" in function "branch_id_of
