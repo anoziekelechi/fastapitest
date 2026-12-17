@@ -2617,6 +2617,54 @@ async def create_firm(
 
 
 
+import re
+
+
+def normalize_purchase_category(value: str) -> str:
+    """
+    Normalize purchase category.
+
+    Rules:
+        - Accept only English alphabet letters (A-Z, a-z).
+        - Allow spaces between words.
+        - Convert multiple spaces into a single space.
+        - Remove leading and trailing spaces.
+        - Convert to Title Case.
+        - Reject numbers and special characters.
+    """
+    if not isinstance(value, str):
+        raise ValueError("Purchase category must be a string.")
+
+    value = value.strip()
+
+    if not value:
+        raise ValueError("Purchase category cannot be empty.")
+
+    if not re.fullmatch(r"[a-zA-Z ]+", value):
+        raise ValueError(
+            "Purchase category must contain only alphabet letters and spaces."
+        )
+
+    value = re.sub(r"\s+", " ", value)
+
+    return value.title()
+
+
+
+
+
+
+from pydantic import BaseModel, field_validator
+
+
+class PurchaseCreate(BaseModel):
+    category: str
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def validate_category(cls, value: str) -> str:
+        return normalize_purchase_category(value)
+
 
 
 
