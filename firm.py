@@ -1,8 +1,8 @@
 #expense_slug_from_category_and_date, where is this from do we still need it 
-#why are you returning response schemas in logics,create_expense_record, delete_expense_category,
+#why are you returning response schemas in logics,create_expense_record, delete_expense_category,delete_expense_record
 #formely in our previous code 
 # its on routes we normally call it via ResponseModel
-# rewrite full logics on,create_expense_category, ,delete_expense_category
+# rewrite full logics on,create_expense_category, ,delete_expense_category,delete_expense_record
 #create_expense_record,delete_expense_recor
 #with its routes using our agreed pattern
 
