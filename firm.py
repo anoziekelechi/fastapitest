@@ -1,48 +1,86 @@
-
 # api/models/receipts.py
 
-delivered_at: datetime | None = Field(
-    default=None,
-    sa_column=Column(nullable=True, index=True),
+class Receipt(SQLModel, table=True):
+    ...
+    goods_delivered: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default="1"),
+    )
+    delivered_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(nullable=True, index=True),
+    )
+    ...
+
+
+
+
+# api/receipts/logics.py — create_receipt
+
+receipt = Receipt(
+    ...
+    sale_type=data.sale_type,
+    goods_delivered=goods_delivered,
+    delivered_at=_utcnow() if goods_delivered else None,   # <-- NEW
+    status=initial_status,
+    ...
 )
 
 
+# api/receipts/logics.py — _apply_payment
 
-#in apply_payment do this
-if (
-    receipt.sale_type == SaleType.LAYAWAY
-    and receipt.balance_due == Decimal("0.00")
-    and not receipt.goods_delivered
-):
-    receipt.goods_delivered = True
-    receipt.delivered_at = _utcnow()
+def _apply_payment(
+    *,
+    receipt: Receipt,
+    amount_base: Decimal,
+    payment_currency: Currency,
+    exchange_rate: Decimal | None,
+    payment_method: FirmPaymentMethod,
+) -> ReceiptPayment:
+    ...
+    # Update running totals
+    receipt.amount_paid_base = money(receipt.amount_paid_base + amount_base)
+    receipt.balance_due = money(receipt.base_total - receipt.amount_paid_base)
+    receipt.status = (
+        PaymentStatus.PAID
+        if receipt.balance_due == Decimal("0.00")
+        else PaymentStatus.PARTIAL
+    )
+
+    # Layaway release: goods delivered when balance hits zero
+    if (
+        receipt.sale_type == SaleType.LAYAWAY
+        and receipt.balance_due == Decimal("0.00")
+        and not receipt.goods_delivered
+    ):
+        receipt.goods_delivered = True
+        receipt.delivered_at = _utcnow()   # <-- NEW — exact release timestamp
+
+    return payment
 
 
+# api/receipts/logics.py — create_quick_sale
 
-For credit sales, set delivered_at = now at 
-creation alongside goods_delivered=True. 
-Then every "when was this delivered?" query
-becomes exact:
-
-
-#you also suggested 
-8.2 The "initial credit deposit" detection
-
-Current: ReceiptPayment.created_at == Receipt.created_at. Fragile — a microsecond difference between the two rows would drop the deposit from the "deposit" bucket.
-
-Better: for credit sales, the first ReceiptPayment by created_at is the initial deposit. Use a subquery:
-
-```sql
-SELECT SUM(amount_base)
-FROM receipt_payments rp
-WHERE rp.receipt_id IN (
-    SELECT r.id FROM receipts r
-    WHERE r.firm_id = :firm_id
-      AND r.sale_type = 'CREDIT_SALE'
-      AND r.created_at BETWEEN :m_start AND :m_end
+receipt = Receipt(
+    ...
+    sale_type=SaleType.IMMEDIATE,
+    goods_delivered=True,
+    delivered_at=_utcnow(),          # <-- NEW
+    status=PaymentStatus.PAID,
+    ...
 )
-AND rp.created_at = (
-    SELECT MIN(rp2.created_at)
-    FROM receipt_payments rp2
-    WHERE rp2.receipt_id = rp.receipt_id
+
+# in create receipt after apply_payment 
+payment = _apply_payment(
+    receipt=receipt,
+    amount_base=deposit,
+    payment_currency=payment_currency,
+    exchange_rate=payment_rate,
+    payment_method=payment_method,
 )
+payment.created_at = receipt.created_at    # <-- exact match
+db.add(payment)
+
+
+
+
