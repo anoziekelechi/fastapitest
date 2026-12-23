@@ -27,6 +27,7 @@ receipt = Receipt(
 )
 
 
+
 # api/receipts/logics.py — _apply_payment
 
 def _apply_payment(
@@ -59,6 +60,7 @@ def _apply_payment(
     return payment
 
 
+
 # api/receipts/logics.py — create_quick_sale
 
 receipt = Receipt(
@@ -70,7 +72,10 @@ receipt = Receipt(
     ...
 )
 
-# in create receipt after apply_payment 
+
+
+#in create_receipt after _apply_payment 
+
 payment = _apply_payment(
     receipt=receipt,
     amount_base=deposit,
@@ -80,7 +85,5 @@ payment = _apply_payment(
 )
 payment.created_at = receipt.created_at    # <-- exact match
 db.add(payment)
-
-
 
 
