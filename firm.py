@@ -1,3 +1,11 @@
+"""Stable service codes."""
+
+RECEIPT_SERVICE_CODE = "receipt"
+DEBTORS_SERVICE_CODE = "debtors"
+EXPENSES_SERVICE_CODE = "expenses"
+LEDGER_SERVICE_CODE = "ledger"          # <-- NEW
+
+
 # ledger/helpers.py
 
 """Ledger helpers — pure date math, no DB, no HTTP."""
